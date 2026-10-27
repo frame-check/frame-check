@@ -193,16 +193,18 @@ Each component should then have a README.md file with instructions on how to run
 
 ### edge_cases
 
-| id                      | title                      | code                                                              | description                                                                   | supported   |
-|:------------------------|:---------------------------|:------------------------------------------------------------------|:------------------------------------------------------------------------------|:------------|
-| <a id="EC-2"></a>EC-2   | Rename Operations          | df = df.rename(columns={'old': 'new'})                            | Changes column names while preserving their data and position.                | ✅          |
-| <a id="EC-3"></a>EC-3   | Set Operations             | df.columns = ['A', 'B', 'C']                                      | Completely replaces the column structure with a new set of names.             | ✅          |
-| <a id="EC-4"></a>EC-4   | Arithmetic Operations      | df['C'] = df['A'] + df['B']                                       | Creates new columns through arithmetic operations on existing columns.        | ✅          |
-| <a id="EC-5"></a>EC-5   | String Accessor            | df[['first', 'last']] = df['name'].str.split(expand=True)         | Expands string content into multiple new columns.                             | ✅          |
-| <a id="EC-7"></a>EC-7   | Pivot Operations           | df.pivot_table(index='date', columns='category', values='amount') | Dramatically reshapes the column structure based on unique values.            | ✅          |
-| <a id="EC-8"></a>EC-8   | Stack/Unstack              | df = df.stack().unstack(level=0)                                  | Converts between index levels and columns, potentially changing column names. | ✅          |
-| <a id="EC-9"></a>EC-9   | Transpose                  | df = df.T                                                         | Swaps rows and columns, turning row indices into column names.                | ✅          |
-| <a id="EC-10"></a>EC-10 | Column Assignment In Chain | df.assign(B=1).assign(C=lambda x: x['B']*2)                       | Creates columns that depend on columns created earlier in the same chain.     | ✅          |
+| id                      | title                      | code                                                                               | description                                                                   | supported   |
+|:------------------------|:---------------------------|:-----------------------------------------------------------------------------------|:------------------------------------------------------------------------------|:------------|
+| <a id="EC-1"></a>EC-1   | Multiindex Columns         | df.columns = pd.MultiIndex.from_tuples([('A', 'one'), ('A', 'two'), ('B', 'one')]) | Creates complex hierarchical column structures that require special handling. | ✅          |
+| <a id="EC-2"></a>EC-2   | Rename Operations          | df = df.rename(columns={'old': 'new'})                                             | Changes column names while preserving their data and position.                | ✅          |
+| <a id="EC-3"></a>EC-3   | Set Operations             | df.columns = ['A', 'B', 'C']                                                       | Completely replaces the column structure with a new set of names.             | ✅          |
+| <a id="EC-4"></a>EC-4   | Arithmetic Operations      | df['C'] = df['A'] + df['B']                                                        | Creates new columns through arithmetic operations on existing columns.        | ✅          |
+| <a id="EC-5"></a>EC-5   | String Accessor            | df[['first', 'last']] = df['name'].str.split(expand=True)                          | Expands string content into multiple new columns.                             | ✅          |
+| <a id="EC-6"></a>EC-6   | Json Normalization         | pd.json_normalize(data)                                                            | Creates columns with nested names from hierarchical data.                     | ✅          |
+| <a id="EC-7"></a>EC-7   | Pivot Operations           | df.pivot_table(index='date', columns='category', values='amount')                  | Dramatically reshapes the column structure based on unique values.            | ✅          |
+| <a id="EC-8"></a>EC-8   | Stack/Unstack              | df = df.stack().unstack(level=0)                                                   | Converts between index levels and columns, potentially changing column names. | ✅          |
+| <a id="EC-9"></a>EC-9   | Transpose                  | df = df.T                                                                          | Swaps rows and columns, turning row indices into column names.                | ✅          |
+| <a id="EC-10"></a>EC-10 | Column Assignment In Chain | df.assign(B=1).assign(C=lambda x: x['B']*2)                                        | Creates columns that depend on columns created earlier in the same chain.     | ✅          |
 
 Note: the full list of supported features can be found [here](https://frame-check.github.io/frame-check/features/).
 

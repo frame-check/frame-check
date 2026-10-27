@@ -374,8 +374,8 @@ supported = true
 title = "MultiIndex columns"
 code = """df.columns = pd.MultiIndex.from_tuples([('A', 'one'), ('A', 'two'), ('B', 'one')])"""
 description = "Creates complex hierarchical column structures that require special handling."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [edge_cases.ec_2]
 title = "Rename operations"
@@ -409,8 +409,8 @@ supported = true
 title = "JSON normalization"
 code = """pd.json_normalize(data)"""
 description = "Creates columns with nested names from hierarchical data."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [edge_cases.ec_7]
 title = "Pivot operations"
