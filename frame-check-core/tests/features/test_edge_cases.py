@@ -1,5 +1,6 @@
 """Feature tests for Edge Cases (EC)."""
 
+import pandas as pd
 import pytest
 from frame_check_core.checker import Checker
 
@@ -238,6 +239,139 @@ df['last']
 """
     fc = Checker.check(code)
     assert {"first", "last"} <= set(fc.dfs["df"].columns.keys())
+    assert len(fc.diagnostics) == 0
+
+
+# --- EC-6: JSON normalization ---
+
+
+@pytest.mark.support(code="#EC-6")
+def test_ec_6_json_normalize():
+    """pd.json_normalize(data) flattens nested keys into 'parent.child' columns."""
+    code = """
+import pandas as pd
+data = [
+    {'id': 1, 'name': {'first': 'Ada', 'last': 'Lovelace'}, 'tags': ['x']},
+    {'id': 2, 'address': {'city': 'London', 'geo': {'lat': 51.5}}},
+]
+df = pd.json_normalize(data)
+df['name.first']
+df['address.geo.lat']
+df['tags']
+df['name']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {
+        "id",
+        "name.first",
+        "name.last",
+        "tags",
+        "address.city",
+        "address.geo.lat",
+    }
+    assert len(fc.diagnostics) == 1
+    assert "Column 'name' does not exist" in fc.diagnostics[0].message
+
+
+@pytest.mark.support(code="#EC-6-1")
+@pytest.mark.parametrize(
+    "args",
+    [
+        "{'a': 1, 'b': {'c': 2.5, 'd': {'e': None}}}",
+        "[{'a': 1}, {'b': {'c': True}}]",
+        "[{'a': 1, 'b': {}}, {'x': {'y': 'z'}}]",
+        "{'a': {'b': {'c': 1}}}, sep='_'",
+        "{'a': {'b': {'c': 1}}}, max_level=0",
+        "{'a': {'b': {'c': 1}}}, max_level=1",
+        "{'a': {'b': {'c': {}}}}, max_level=2",
+        "{'a': {'b': {'c': {}}}}, max_level=3",
+        "data={'a': {'b': 1}}, sep='/', max_level=None",
+        "[]",
+        "{}",
+        "{'a.b': 1, 'a': {'b': 2}}",
+        "{'a': [{'b': 1}], 'c': (1, 2)}",
+        "{'a': {'b': 1}}, None, None, None, None, 'raise', '__'",
+    ],
+)
+def test_ec_6_1_json_normalize_matches_pandas(args: str):
+    """The flattened column names are the ones pandas creates."""
+    expected = set(eval(f"pd.json_normalize({args})", {"pd": pd}).columns)
+    fc = Checker.check(f"import pandas as pd\ndf = pd.json_normalize({args})\n")
+    assert set(fc.dfs["df"].columns) == expected
+
+
+@pytest.mark.support(code="#EC-6-2")
+def test_ec_6_2_json_normalize_imported_from_pandas():
+    code = """
+from pandas import json_normalize
+df = json_normalize({'a': {'b': 1}})
+df['a.b']
+df['a']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {"a.b"}
+    assert len(fc.diagnostics) == 1
+    assert "Column 'a' does not exist" in fc.diagnostics[0].message
+
+
+@pytest.mark.support(code="#EC-6-3")
+@pytest.mark.parametrize(
+    "args",
+    [
+        # Data that isn't a literal
+        "load()",
+        "response.json()['items']",
+        "records",
+        # A value that may be a dict to flatten
+        "{'a': payload}",
+        "[{'a': 1}, {'b': fetch()}]",
+        # Keys that aren't literal strings
+        "{key: 1}",
+        "{1: {'b': 2}}",
+        "{'': {'b': 2}}",
+        # Nested records, meta columns and prefixes
+        "{'a': [{'b': 1}]}, record_path='a'",
+        "{'a': [{'b': 1}]}, 'a'",
+        "{'a': 1}, meta=['a']",
+        "{'a': 1}, record_prefix='r_'",
+        "{'a': 1}, meta_prefix='m_'",
+        # Separator or depth that doesn't resolve
+        "{'a': {'b': 1}}, sep=separator",
+        "{'a': {'b': 1}}, max_level=depth",
+        "{'a': {'b': 1}}, **options",
+        # Items that aren't records
+        "[{'a': 1}, None]",
+        "['a', 'b']",
+    ],
+)
+def test_ec_6_3_unknown_json_normalize_result_is_not_tracked(args: str):
+    """When the flattened names can't be known, nothing is reported."""
+    code = f"""
+import pandas as pd
+df = pd.DataFrame({{'old': [1]}})
+df = pd.json_normalize({args})
+df['a']
+df['a.b']
+df['r_a']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
+@pytest.mark.support(code="#EC-6-4")
+def test_ec_6_4_json_normalize_of_records_built_in_place():
+    """Records appended after their definition make the result unknown."""
+    code = """
+import pandas as pd
+records = []
+for item in items:
+    records.append({'id': item.id, 'meta': {'size': item.size}})
+df = pd.json_normalize(records)
+df['meta.size']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
     assert len(fc.diagnostics) == 0
 
 

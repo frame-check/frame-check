@@ -242,3 +242,95 @@ def pd_pivot_table(args: list[Result], keywords: dict[str, Result]) -> PDFuncRes
         return None, None
     params = bind_positional(args[1:], keywords, PIVOT_TABLE_PARAMS)
     return None, pivot_table_error(data.columns, data.label, params)
+
+
+# Positions of the json_normalize parameters after `data`
+_JSON_NORMALIZE_PARAMS = {
+    "record_path": 1,
+    "meta": 2,
+    "meta_prefix": 3,
+    "record_prefix": 4,
+    "sep": 6,
+    "max_level": 7,
+}
+
+
+@PD.register("json_normalize")
+def pd_json_normalize(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
+    """
+    Handle pd.json_normalize(data, ..., sep=".", max_level=None).
+
+    For literal records, the columns are the keys, with nested dicts
+    flattened into `parent<sep>child` names. Anything that can't be resolved
+    (non-literal data, record_path/meta, a value that may be a dict) leaves
+    the result untracked.
+    """
+    if UNPACKED in keywords:
+        return None, None
+
+    def param(key: str, default: Result) -> Result:
+        idx = _JSON_NORMALIZE_PARAMS[key]
+        given = key in keywords or len(args) > idx
+        return idx_or_key(args, keywords, idx=idx, key=key) if given else default
+
+    # record_path extracts nested records and adds meta columns; how
+    # record_prefix applies without it differs between pandas versions
+    if any(
+        param(key, None) is not None
+        for key in ("record_path", "meta", "meta_prefix", "record_prefix")
+    ):
+        return None, None
+    sep = param("sep", ".")
+    max_level = param("max_level", None)
+    if not isinstance(sep, str) or not (
+        max_level is None or (type(max_level) is int and max_level >= 0)
+    ):
+        return None, None
+
+    data = idx_or_key(args, keywords, idx=0, key="data")
+    records = [data] if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        return None, None
+    columns: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            return None, None
+        if not _flatten_record(record, "", sep, 0, max_level, columns):
+            return None, None
+    return columns, None
+
+
+def _flatten_record(
+    record: dict,
+    prefix: str,
+    sep: str,
+    level: int,
+    max_level: int | None,
+    columns: set[str],
+) -> bool:
+    """
+    Add the flattened column names of `record` to `columns`.
+
+    Nested dicts are flattened while `level < max_level` (an empty one adds
+    no column); deeper values are kept as-is. Returns False when a name
+    can't be known: a key that isn't a string, or a value that may be a dict
+    but didn't resolve.
+    """
+    for key, value in record.items():
+        if not isinstance(key, str) or not key:
+            # Unresolved keys, non-string keys (pandas turns them into str)
+            # and empty keys (named differently between pandas versions)
+            return False
+        name = f"{prefix}{sep}{key}" if level else key
+        if max_level is not None and level >= max_level:
+            columns.add(name)
+        elif isinstance(value, dict):
+            if not _flatten_record(value, name, sep, level + 1, max_level, columns):
+                return False
+        elif value is None or isinstance(value, (str, int, float, list)):
+            # bool is an int; lists aren't flattened
+            columns.add(name)
+        else:
+            # A variable or call that may evaluate to a dict
+            return False
+    return True

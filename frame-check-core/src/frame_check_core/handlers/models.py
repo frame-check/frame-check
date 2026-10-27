@@ -27,6 +27,7 @@ Result = Union[
     str,
     bool,
     int,
+    float,
     dict,
     list,
     ColumnLambda,
@@ -80,6 +81,9 @@ def get_value(
             return result
 
         case ast.Constant(value=int(result)):
+            return result
+
+        case ast.Constant(value=float(result)):
             return result
 
         case ast.List(elts=elts) | ast.Tuple(elts=elts):
