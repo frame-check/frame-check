@@ -576,6 +576,22 @@ df["c"]
     assert len(checker.diagnostics) == 1
 
 
+# --- Frames rebound to something else ---
+
+
+def test_selecting_a_column_rebinds_to_a_series():
+    """df = df["A"] holds a Series: its labels are rows, not columns."""
+    code = """
+import pandas as pd
+df = pd.DataFrame({"A": [1, 2]})
+df = df["A"]
+df["x"]
+"""
+    checker = Checker.check(code)
+    assert "df" not in checker.dfs
+    assert checker.diagnostics == []
+
+
 # --- Right-hand side reads from other frames ---
 
 
@@ -641,6 +657,7 @@ df["b"], df["c"] = df["z"], 1
         "rows[0].update(x=1)",
         "for row in rows:\n    row['x'] = 1",
         "if flag:\n    rows.append({'x': 1})",
+        "for i in range(3):\n    rows.append({'x': i})",
     ],
 )
 def test_list_changed_in_place_is_not_resolved(change: str):
@@ -659,7 +676,12 @@ df['x']
 
 @pytest.mark.parametrize(
     "change",
-    ["data['x'] = [1]", "data.update(x=[1])", "data.setdefault('x', [1])"],
+    [
+        "data['x'] = [1]",
+        "data.update(x=[1])",
+        "data.setdefault('x', [1])",
+        "del data['a']",
+    ],
 )
 def test_dict_changed_in_place_is_not_resolved(change: str):
     code = f"""
