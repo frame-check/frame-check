@@ -555,6 +555,28 @@ def df_reindex(
     return columns, names, None
 
 
+@DF.register("set_axis")
+def df_set_axis(
+    columns: set[str], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """Handle df.set_axis(labels, *, axis=0): axis=1 replaces the columns."""
+    if "inplace" in keywords or UNPACKED in keywords:
+        # pandas < 2 could set the axis in place
+        return None, None, None
+    axis = keywords.get("axis", 0)
+    if axis in (0, "index", "rows"):
+        return columns, columns, None
+    labels = idx_or_key(args, keywords, idx=0, key="labels")
+    if (
+        axis in (1, "columns")
+        and isinstance(labels, list)
+        and all(isinstance(label, str) for label in labels)
+    ):
+        return columns, {label for label in labels if isinstance(label, str)}, None
+    # Unresolved labels, or tuples making MultiIndex columns
+    return columns, None, None
+
+
 @DF.register("filter")
 def df_filter(
     columns: set[str], args: list[Result], keywords: dict[str, Result]

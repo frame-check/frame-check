@@ -205,6 +205,50 @@ df['A']
     assert len(fc.diagnostics) == 0
 
 
+@pytest.mark.support(code="#EC-3-3")
+def test_ec_3_3_set_axis_columns():
+    """df.set_axis([...], axis=1) returns a frame with the new labels."""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'a': [1], 'b': [2]})
+renamed = df.set_axis(['A', 'B'], axis='columns')
+same = df.set_axis(['r1'])
+renamed['A']
+renamed['a']
+same['a']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["renamed"].columns) == {"A", "B"}
+    assert set(fc.dfs["same"].columns) == {"a", "b"}
+    assert len(fc.diagnostics) == 1
+    assert "Column 'a' does not exist on DataFrame 'renamed'" in (
+        fc.diagnostics[0].message
+    )
+
+
+@pytest.mark.support(code="#EC-3-4")
+@pytest.mark.parametrize(
+    "call",
+    [
+        "df = df.set_axis(names, axis=1)",
+        "df = df.set_axis(load(), axis=1)",
+        "df = df[df['a'] > 0].set_axis(['A', 'B'], axis=1)",
+        "df.set_axis(['A', 'B'], axis=1, inplace=True)",
+    ],
+)
+def test_ec_3_4_set_axis_with_unknown_labels_stops_tracking(call: str):
+    code = f"""
+import pandas as pd
+df = pd.DataFrame({{'a': [1], 'b': [2]}})
+names = load_names()
+{call}
+df['A']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
 # --- EC-4: Arithmetic operations ---
 
 
