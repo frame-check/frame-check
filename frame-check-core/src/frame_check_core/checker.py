@@ -42,6 +42,7 @@ from frame_check_core.extractors import extract, extract_single_column_ref
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
 from frame_check_core.handlers.models import DF, PD, Result, get_result
 from frame_check_core.labels import Label, is_label, literal_label
+from frame_check_core.refs import ColumnRef
 from frame_check_core.tracker import Relaxed, Strict, Tracker
 
 # Marks a name that has no definition (None is a valid definition)
@@ -2295,6 +2296,14 @@ class Checker(ast.NodeVisitor):
         self._forget_mutated(node.iter)
         self.visit(node.iter)
         self.visit(node.target)
+        # The target takes each item in turn: whatever it was before, its
+        # value is unknown in the body (`for name in cols: df[name] = 1`),
+        # and a frame it held is no longer its frame (`for df2 in frames:`
+        # rebinds an alias of df, without changing df)
+        targets: set[str] = set()
+        _collect_target_names(node.target, targets)
+        for name in targets:
+            self._forget(name)
         self._visit_loop_body(node.body)
         for stmt in node.orelse:
             self.visit(stmt)
@@ -2878,6 +2887,22 @@ class Checker(ast.NodeVisitor):
             self._skip_subscripts.add(id(ref.node))
         self.generic_visit(node)
 
+    def _formatted_label(self, key: ast.expr) -> Label | None:
+        """The label of an f-string key whose parts are known (`f"c_{i}"`)."""
+        if isinstance(key, ast.JoinedStr):
+            label = get_result(key, self.definitions)
+            if is_label(label):
+                return label
+        return None
+
+    def _formatted_ref(self, node: ast.Subscript) -> ColumnRef | None:
+        """A read like `df[f"c_{i}"]`, when the f-string's parts are known."""
+        match node:
+            case ast.Subscript(value=ast.Name(id=name), slice=key, ctx=ast.Load()):
+                if (label := self._formatted_label(key)) is not None:
+                    return ColumnRef(node=node, df_name=name, col_names=[label])
+        return None
+
     def _check_chained_read(self, node: ast.Subscript) -> None:
         """
         Validate a single-column read on a method chain, e.g. `df.assign(A=1)["A"]`.
@@ -2885,7 +2910,10 @@ class Checker(ast.NodeVisitor):
         Args:
             node: The subscript AST node whose value is a call.
         """
-        if (col_name := literal_label(node.slice)) is None:
+        col_name = literal_label(node.slice)
+        if col_name is None:
+            col_name = self._formatted_label(node.slice)
+        if col_name is None:
             return
 
         frame = self._eval_frame(node.value)
@@ -2952,7 +2980,7 @@ class Checker(ast.NodeVisitor):
             self._check_chained_read(node)
             return self.generic_visit(node)
 
-        ref = extract_single_column_ref(node)
+        ref = extract_single_column_ref(node) or self._formatted_ref(node)
         if ref is None:
             return self.generic_visit(node)
 

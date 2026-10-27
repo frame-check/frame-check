@@ -101,6 +101,9 @@ def get_value(
             # Look up variable value in definitions
             return definitions.get(name, Unknown)
 
+        case ast.JoinedStr(values=values):
+            return _format_fstring(values, definitions)
+
         case ast.Dict(keys=keys, values=values):
             result_dict = {}
             for key_node, value_node in zip(keys, values):
@@ -125,6 +128,50 @@ def get_value(
 
         case _:
             return Unknown
+
+
+# f-string conversions: !s, !r, !a
+_CONVERSIONS: dict[int, Callable[[object], str]] = {
+    ord("s"): str,
+    ord("r"): repr,
+    ord("a"): ascii,
+}
+
+
+def _format_fstring(values: list[ast.expr], definitions: dict[str, Result]) -> Result:
+    """
+    The value of an f-string whose parts all resolve, e.g. `f"c_{i}"` with
+    `i = 1` gives "c_1".
+
+    Only strings and integers are formatted (as `format()` would), with an
+    optional conversion and a format spec that resolves too. Anything else
+    (an unresolved name, a call, an expression) gives Unknown.
+    """
+    parts = []
+    for part in values:
+        match part:
+            case ast.Constant(value=str(text)):
+                parts.append(text)
+            case ast.FormattedValue(
+                value=expr, conversion=conversion, format_spec=spec
+            ):
+                value = get_value(expr, definitions)
+                if type(value) is not str and type(value) is not int:
+                    return Unknown
+                if conversion != -1:
+                    if conversion not in _CONVERSIONS:
+                        return Unknown
+                    value = _CONVERSIONS[conversion](value)
+                format_spec = "" if spec is None else get_value(spec, definitions)
+                if not isinstance(format_spec, str):
+                    return Unknown
+                try:
+                    parts.append(format(value, format_spec))
+                except ValueError:
+                    return Unknown
+            case _:
+                return Unknown
+    return "".join(parts)
 
 
 def _lambda_columns(body: ast.expr, param: str) -> tuple[Label, ...]:
