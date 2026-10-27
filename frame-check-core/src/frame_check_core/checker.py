@@ -73,6 +73,18 @@ def _same_state(a: _State, b: _State) -> bool:
     return all(value is b[1][name] for name, value in a[1].items())
 
 
+def _irrefutable(pattern: ast.pattern) -> bool:
+    """Whether `pattern` matches any subject (`_`, `name`, `_ as x`, `a | _`)."""
+    match pattern:
+        case ast.MatchAs(pattern=None):
+            return True
+        case ast.MatchAs(pattern=inner) if inner is not None:
+            return _irrefutable(inner)
+        case ast.MatchOr(patterns=alternatives):
+            return any(_irrefutable(p) for p in alternatives)
+    return False
+
+
 def _state_signature(state: _State) -> tuple[object, ...]:
     """
     A summary of `state` that changes whenever a merge widens it.
@@ -2074,6 +2086,62 @@ class Checker(ast.NodeVisitor):
             self._may_be_caught -= 1
 
     visit_AsyncWith = visit_With
+
+    def visit_Match(self, node: ast.Match) -> None:
+        """
+        Visit each case from the state after the subject, then merge them.
+
+        Outcomes merge like the branches of an `if` (see `visit_If`). Unless
+        a case always matches (`case _:` or a bare capture, without guard),
+        no case may match, and the state before the cases is merged too.
+
+        A failing guard or a later sub-pattern may leave names bound by an
+        earlier pattern, so every name any pattern captures is forgotten
+        before the cases.
+
+        Args:
+            node: The match statement AST node.
+        """
+        self.visit(node.subject)
+        captured = {
+            child.name
+            for case in node.cases
+            for child in ast.walk(case.pattern)
+            if isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name
+        } | {
+            child.rest
+            for case in node.cases
+            for child in ast.walk(case.pattern)
+            if isinstance(child, ast.MatchMapping) and child.rest
+        }
+        for name in captured:
+            self._bound.add(name)
+            self.dfs.pop(name, None)
+            self.definitions.pop(name, None)
+
+        names = captured | {
+            child.id
+            for case in node.cases
+            for child in ast.walk(case)
+            if type(child) is ast.Name
+        }
+        before = self._save_state(names)
+        outcomes = []
+        for case in node.cases:
+            self._load_state(names, before)
+            self.visit(case.pattern)
+            if case.guard is not None:
+                self.visit(case.guard)
+            for stmt in case.body:
+                self.visit(stmt)
+            outcomes.append((self._branch_exits(case.body), self._save_state(names)))
+
+        live = [state for exits, state in outcomes if not exits]
+        if not any(
+            case.guard is None and _irrefutable(case.pattern) for case in node.cases
+        ):
+            live.append(before)
+        self._merge_states(names, before, live or [state for _, state in outcomes])
 
     def _merge_trackers(
         self,

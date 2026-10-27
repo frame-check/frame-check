@@ -296,3 +296,142 @@ except* KeyError:
 print(df["b"], df["z"])
 """)
     assert missing(checker) == ["Column 'z' does not exist on DataFrame 'df'."]
+
+
+# match
+
+
+def test_each_case_starts_from_the_state_before_the_match():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+match x:
+    case 1:
+        df = df.drop(columns="b")
+    case _:
+        print(df["b"])
+""")
+    assert checker.diagnostics == []
+
+
+def test_columns_after_match_are_the_union_of_cases():
+    checker = check("""
+df = pd.DataFrame({"a": [1]})
+match x:
+    case 1:
+        df["b"] = 1
+    case 2:
+        df["c"] = 1
+    case _:
+        pass
+print(df["b"], df["c"], df["z"])
+""")
+    assert missing(checker) == ["Column 'z' does not exist on DataFrame 'df'."]
+
+
+def test_column_dropped_in_every_case_is_reported_once():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+match x:
+    case 1:
+        df = df.drop(columns="b")
+    case _:
+        df = df.drop(columns=["b"])
+print(df["b"])
+""")
+    assert missing(checker) == ["Column 'b' does not exist on DataFrame 'df'."]
+
+
+def test_without_irrefutable_case_no_case_may_match():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+match x:
+    case 1:
+        df = df.drop(columns="b")
+    case 2:
+        df = df.drop(columns="b")
+print(df["b"])
+""")
+    assert checker.diagnostics == []
+
+
+def test_bare_capture_is_irrefutable():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+match x:
+    case 1:
+        df = df.drop(columns="b")
+    case other:
+        df = df.drop(columns="b")
+print(df["b"])
+""")
+    assert missing(checker) == ["Column 'b' does not exist on DataFrame 'df'."]
+
+
+def test_guarded_wildcard_is_not_irrefutable():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+match x:
+    case 1:
+        df = df.drop(columns="b")
+    case _ if cond:
+        df = df.drop(columns="b")
+print(df["b"])
+""")
+    assert checker.diagnostics == []
+
+
+def test_missing_column_in_guard_is_reported():
+    checker = check("""
+df = pd.DataFrame({"a": [1]})
+match x:
+    case 1 if df["z"].any():
+        pass
+""")
+    assert missing(checker) == ["Column 'z' does not exist on DataFrame 'df'."]
+
+
+def test_cases_that_return_do_not_reach_the_code_after():
+    checker = check("""
+def f(x):
+    df = pd.DataFrame({"a": [1], "b": [2]})
+    match x:
+        case 1:
+            return df["b"]
+        case _:
+            df = df.drop(columns="b")
+    return df["b"]
+""")
+    assert missing(checker) == ["Column 'b' does not exist on DataFrame 'df'."]
+
+
+def test_captured_name_is_no_longer_a_tracked_frame():
+    checker = check("""
+df = pd.DataFrame({"a": [1]})
+match load():
+    case {"frame": df}:
+        print(df["z"])
+    case [*df]:
+        pass
+    case {**df}:
+        pass
+print(df["z"])
+""")
+    assert checker.diagnostics == []
+    assert "df" not in checker.dfs
+
+
+def test_match_inside_try_inside_loop():
+    checker = check("""
+df = pd.DataFrame({"a": [1], "b": [2]})
+for x in xs:
+    try:
+        match x:
+            case 1:
+                df = df.drop(columns="b")
+            case _:
+                print(df["b"])
+    except KeyError:
+        pass
+    print(df["z"])
+""")
+    assert missing(checker) == ["Column 'z' does not exist on DataFrame 'df'."]
