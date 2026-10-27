@@ -755,6 +755,35 @@ class Checker(ast.NodeVisitor):
         if type(node.ctx) is ast.Store:
             self._bound.add(node.id)
 
+    def _forget_mutated(self, expr: ast.expr) -> None:
+        """
+        Forget the value of a list or dict that `expr` may change in place.
+
+        `expr` is the container part of a mutation, e.g. `rows` in
+        `rows.append(...)` or `rows[0]["x"] = 1`. Its definition would
+        otherwise keep describing the container before the change, and
+        frames built from it (`pd.DataFrame(rows)`) would get stale columns.
+        """
+        while isinstance(expr, (ast.Attribute, ast.Subscript)):
+            expr = expr.value
+        if isinstance(expr, ast.Name) and isinstance(
+            self.definitions.get(expr.id), (list, dict)
+        ):
+            del self.definitions[expr.id]
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        """A method or attribute of a list or dict (`rows.append`) may change it."""
+        self._forget_mutated(node.value)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        """`x += ...` changes `x`, in place for a list (`rows += [...]`)."""
+        if isinstance(node.target, ast.Name):
+            self.definitions.pop(node.target.id, None)
+        else:
+            self._forget_mutated(node.target)
+        self.generic_visit(node)
+
     def visit_arg(self, node: ast.arg) -> None:
         """Record function and lambda parameters as bound names."""
         self._bound.add(node.arg)
@@ -1758,6 +1787,8 @@ class Checker(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
         """Visit a for loop; see `_visit_loop_body`."""
+        # The body may change the items (`for row in rows: row["x"] = 1`)
+        self._forget_mutated(node.iter)
         self.visit(node.iter)
         self.visit(node.target)
         self._visit_loop_body(node.body)
@@ -2167,6 +2198,10 @@ class Checker(ast.NodeVisitor):
         Args:
             node: The subscript AST node to validate.
         """
+        if type(node.ctx) is not ast.Load:
+            # rows["x"] = 1, del rows[0]: the container changes in place
+            self._forget_mutated(node.value)
+
         # Skip if already handled in visit_Assign
         if id(node) in self._skip_subscripts:
             return self.generic_visit(node)

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from frame_check_core.checker import Checker
 
 CSV_TEST_FILE = (Path(__file__).parent / "data" / "csv_file.csv").as_posix()
@@ -628,3 +629,58 @@ df["b"], df["c"] = df["z"], 1
     checker = Checker.check(code)
     assert len(checker.diagnostics) == 1
     assert "Column 'z' does not exist" in checker.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "rows.append({'x': 1})",
+        "rows.extend([{'x': 1}])",
+        "rows += [{'x': 1}]",
+        "rows[0]['x'] = 1",
+        "rows[0].update(x=1)",
+        "for row in rows:\n    row['x'] = 1",
+        "if flag:\n    rows.append({'x': 1})",
+    ],
+)
+def test_list_changed_in_place_is_not_resolved(change: str):
+    """A list built up after its definition no longer describes the frame."""
+    code = f"""
+import pandas as pd
+rows = [{{'a': 1}}]
+{change}
+df = pd.DataFrame(rows)
+df['x']
+"""
+    checker = Checker.check(code)
+    assert "df" not in checker.dfs
+    assert checker.diagnostics == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["data['x'] = [1]", "data.update(x=[1])", "data.setdefault('x', [1])"],
+)
+def test_dict_changed_in_place_is_not_resolved(change: str):
+    code = f"""
+import pandas as pd
+data = {{'a': [1]}}
+{change}
+df = pd.DataFrame(data)
+df['x']
+"""
+    checker = Checker.check(code)
+    assert "df" not in checker.dfs
+    assert checker.diagnostics == []
+
+
+def test_unchanged_list_is_still_resolved():
+    code = """
+import pandas as pd
+rows = [{'a': 1}]
+df = pd.DataFrame(rows)
+df['x']
+"""
+    checker = Checker.check(code)
+    assert set(checker.dfs["df"].columns) == {"a"}
+    assert len(checker.diagnostics) == 1
