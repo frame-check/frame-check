@@ -1,4 +1,4 @@
-"""Feature tests for reindex and filter (CRM-11, CRM-13), compared with pandas."""
+"""Feature tests for column selections (CRM-9, CRM-11, CRM-13), compared with pandas."""
 
 import pandas as pd
 import pytest
@@ -111,4 +111,68 @@ def test_groupby_valid_keys_are_not_reported(call: str):
     fc = Checker.check(
         f'import pandas as pd\ndf = pd.DataFrame({{"A": [1], "B": [2]}})\n{stmt}\n'
     )
+    assert fc.diagnostics == []
+
+
+def _check(body: str) -> Checker:
+    return Checker.check(
+        f'import pandas as pd\ndf = pd.DataFrame({{"A": [1], "B": [2], "C": [3]}})\n{body}\n'
+    )
+
+
+# --- CRM-9: iloc selection ---
+
+
+@pytest.mark.support(code="#CRM-9")
+def test_crm_9_iloc_column_selection_stops_tracking():
+    """df = df.iloc[:, [0, 1]]: column order isn't tracked, so the frame is dropped."""
+    fc = _check('df = df.iloc[:, [0, 1]]\ndf["C"]\ndf["Z"]')
+    assert "df" not in fc.dfs
+    assert fc.diagnostics == []
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "df.iloc[:, [0, 1]]",
+        "df.iloc[:, 0:2]",
+        "df.iloc[:, -1]",
+        "df.iloc[0]",
+        "df.iloc[0, :]",
+        "df.iloc[rows]",
+        "df.iloc[:, [0]].copy()",
+        "df.iloc[:, [0]].rename(columns=str.lower)",
+        "df[df.columns[:2]]",
+        "df[list(df.columns[1:])]",
+        'df["A"]',
+        "df.at[0, 'A']",
+        "df.iat[0, 0]",
+    ],
+)
+def test_unknown_column_subset_stops_tracking(selection: str):
+    """No stale schema: a column dropped by the selection isn't kept around."""
+    fc = _check(
+        f'df = {selection}\nother = pd.DataFrame({{"A": [1], "C": [2]}})\nm = df.merge(other, on="A")\nm["C"]'
+    )
+    assert "df" not in fc.dfs
+    assert fc.diagnostics == []
+
+
+@pytest.mark.parametrize(
+    "selection",
+    ["df.iloc[:2]", "df.iloc[[0, 1]]", "df.iloc[1:, :]", "df.iloc[[0], :].copy()"],
+)
+def test_iloc_row_selection_keeps_columns(selection: str):
+    data = pd.DataFrame({"A": [1, 2], "B": [3, 4], "C": [5, 6]})
+    expected = set(eval(selection, {"df": data}).columns)
+    fc = _check(f'out = {selection}\nout["Z"]')
+    out = fc.dfs.get("out")
+    assert out is not None and set(out.columns) == expected
+    assert len(fc.diagnostics) == 1
+    assert "'Z' does not exist" in fc.diagnostics[0].message
+
+
+def test_iloc_selection_into_new_name_is_not_tracked():
+    fc = _check('out = df.iloc[:, [0]]\nout["B"]')
+    assert "out" not in fc.dfs
     assert fc.diagnostics == []

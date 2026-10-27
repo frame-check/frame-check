@@ -396,6 +396,70 @@ def _keyword(call: ast.Call, name: str) -> ast.expr | None:
     return next((kw.value for kw in call.keywords if kw.arg == name), None)
 
 
+def _full_slice(expr: ast.expr) -> bool:
+    """Whether `expr` is a bare `:` slice."""
+    match expr:
+        case ast.Slice(lower=None, upper=None, step=None):
+            return True
+    return False
+
+
+def _iloc_keeps_columns(key: ast.expr) -> bool:
+    """
+    Whether `df.iloc[key]` is certainly a frame with all of `df`'s columns.
+
+    That is a row slice or list (`df.iloc[:5]`, `df.iloc[[0, 2]]`), or
+    `df.iloc[rows, :]` with such rows. A scalar row (`df.iloc[0]`) gives a
+    Series, and an unresolved key may be one.
+    """
+    match key:
+        case ast.Tuple(elts=[rows, cols]):
+            return _full_slice(cols) and _iloc_keeps_columns(rows)
+        case ast.Slice() | ast.List():
+            return True
+    return False
+
+
+def _narrows_columns(expr: ast.expr) -> bool:
+    """
+    Whether the spine of `expr` goes through a selection of columns.
+
+    That is a column indexer (`.iloc[:, [0, 1]]`, `.loc[:, mask]`,
+    `.loc[:, "A"]`), a scalar row (`.iloc[0]`, a Series), a scalar accessor
+    (`.at`, `.iat`), a single label or list (`df["A"]`, `df[["A"]]`), or a
+    key computed from the frame's columns (`df[df.columns[:3]]`).
+
+    Used when such an expression couldn't be evaluated: the result has an
+    unknown subset of the columns, or isn't a frame at all.
+    """
+    while True:
+        match expr:
+            case ast.Subscript(
+                value=ast.Attribute(value=inner, attr="iloc"), slice=key
+            ):
+                if not _iloc_keeps_columns(key):
+                    return True
+                expr = inner
+            case ast.Subscript(value=ast.Attribute(value=inner, attr="loc"), slice=key):
+                match key:
+                    case ast.Tuple(elts=[_, cols]) if not _full_slice(cols):
+                        return True
+                expr = inner
+            case ast.Subscript(value=ast.Attribute(attr="at" | "iat")):
+                return True
+            case ast.Subscript(value=inner, slice=key):
+                if isinstance(key, (ast.List, ast.Constant)) or any(
+                    isinstance(child, ast.Attribute) and child.attr == "columns"
+                    for child in ast.walk(key)
+                ):
+                    return True
+                expr = inner
+            case ast.Call(func=inner) | ast.Attribute(value=inner):
+                expr = inner
+            case _:
+                return False
+
+
 def _references_name(node: ast.AST, name: str) -> bool:
     """Check whether `name` is used anywhere inside `node`."""
     return any(
@@ -927,6 +991,17 @@ class Checker(ast.NodeVisitor):
                 if result is None or result[2] is None:
                     return None
                 return f"{label}.{method_name}(...)", result[2].columns
+            case ast.Subscript(
+                value=ast.Attribute(value=inner, attr="iloc"), slice=key
+            ):
+                # df.iloc[:5], df.iloc[rows, :]. Positional column selections
+                # aren't mapped to names: column order isn't tracked.
+                if not _iloc_keeps_columns(key):
+                    return None
+                frame = self._eval_frame(inner)
+                if frame is None:
+                    return None
+                return f"{frame[0]}.iloc[...]", frame[1]
             case ast.Subscript(value=inner, slice=ast.List(elts=elts)):
                 # df[["A", "B"]]
                 frame = self._eval_frame(inner)
@@ -1766,6 +1841,9 @@ class Checker(ast.NodeVisitor):
                 or self._is_pandas_call(node.value)
                 # df = df.T, df = df.stack().unstack(): unknown columns
                 or _reshapes(node.value)
+                # df = df.iloc[:, [0, 1]], df = df.loc[:, mask]: an unknown
+                # subset of the columns (or a Series)
+                or _narrows_columns(node.value)
             ):
                 del self.dfs[var_name]
             elif var_name in self.dfs:
