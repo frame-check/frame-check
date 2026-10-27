@@ -337,15 +337,15 @@ supported = true
 title = "iloc selection"
 code = """df = df.iloc[:, [0, 1]]"""
 description = "Position-based selection that keeps only columns at specified indices."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_10]
 title = "Boolean mask"
 code = """df = df.loc[:, ~df.columns.str.startswith('temp')]"""
 description = "Uses boolean masking to remove columns based on conditions."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_11]
 title = "filter method"
@@ -358,8 +358,8 @@ supported = true
 title = "drop_duplicates"
 code = """df = df.T.drop_duplicates().T"""
 description = "Can indirectly remove columns when applied after transposing."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_13]
 title = "reindex"
