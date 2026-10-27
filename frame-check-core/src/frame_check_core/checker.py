@@ -63,13 +63,21 @@ def _same_state(a: _State, b: _State) -> bool:
     """Whether merging `b` into `a` can't change it (a cheap, partial check)."""
     if a[2] != b[2] or a[3] != b[3]:
         return False
+    # Tracker ids of `a` by those of `b`: the same aliases in both
+    pairs: dict[int, int] = {}
     for name, x in a[0].items():
         y = b[0][name]
         if x is None or y is None:
             if x is not y:
                 return False
-        elif x.mode != y.mode or x.columns != y.columns:
+        elif (
+            x.mode != y.mode
+            or x.columns != y.columns
+            or pairs.setdefault(id(y), id(x)) != id(x)
+        ):
             return False
+    if len(set(pairs.values())) != len(pairs):
+        return False
     return all(value is b[1][name] for name, value in a[1].items())
 
 
@@ -824,14 +832,19 @@ class Checker(ast.NodeVisitor):
                 self._add_try_state(names, states)
 
     def _add_try_state(self, names: set[str], states: list[_State]) -> None:
-        """Append a copy of the current state of `names`, unless unchanged."""
+        """
+        Append a copy of the current state of `names`, unless unchanged.
+
+        Aliases (names sharing a tracker) share the copy.
+        """
         trackers, values, named, named_columns = self._save_state(names)
-        state: _State = (
-            {n: t.copy() if t is not None else None for n, t in trackers.items()},
-            values,
-            named,
-            named_columns,
-        )
+        copies: dict[int, Tracker[Strict] | Tracker[Relaxed]] = {}
+        for name, tracker in trackers.items():
+            if tracker is not None:
+                if (copy := copies.get(id(tracker))) is None:
+                    copy = copies[id(tracker)] = tracker.copy()
+                trackers[name] = copy
+        state: _State = (trackers, values, named, named_columns)
         if not states or not _same_state(states[-1], state):
             states.append(state)
 
@@ -985,7 +998,12 @@ class Checker(ast.NodeVisitor):
         visible = {n: t for n, t in saved_dfs.items() if n not in local_names}
         copies = {}
         if deferred:
-            copies = {n: t.copy() for n, t in visible.items()}
+            # Aliases share their copy
+            copied: dict[int, Tracker[Strict] | Tracker[Relaxed]] = {}
+            for n, t in visible.items():
+                if id(t) not in copied:
+                    copied[id(t)] = t.copy()
+                copies[n] = copied[id(t)]
             visible = dict(copies)
             self._quiet = (saved_quiet - local_names) | copies.keys()
         else:
@@ -1397,7 +1415,7 @@ class Checker(ast.NodeVisitor):
         """
         tracker = self.dfs.get(target)
         if tracker is not None and _root_name(value) == target:
-            tracker.set_columns(set(columns))
+            self._unshare(target).set_columns(set(columns))
         else:
             self.dfs[target] = Tracker.new_with_columns(target, columns=list(columns))
         self._update_named_index(target, value)
@@ -1673,7 +1691,7 @@ class Checker(ast.NodeVisitor):
         if tracker is not None:
             if updated_df is None:
                 # Changed in place in a way we can't follow: stop tracking
-                del self.dfs[label]
+                self._untrack(label)
             elif updated_df.columns != original_df.columns:
                 tracker.set_columns(updated_df.columns)
 
@@ -1756,7 +1774,7 @@ class Checker(ast.NodeVisitor):
                 if is_label(column):
                     tracker.try_add(column)
         elif not _references_name(key, df_name):
-            del self.dfs[df_name]
+            self._untrack(df_name)
 
     def _apply_indexer_assignment(self, target: ast.expr) -> None:
         """
@@ -1787,7 +1805,7 @@ class Checker(ast.NodeVisitor):
                 if is_label(column):
                     tracker.try_add(column)
         elif not _references_name(col_selector, df_name):
-            del self.dfs[df_name]
+            self._untrack(df_name)
 
     def _apply_columns_assignment(self, target: ast.expr, value: ast.expr) -> None:
         """
@@ -1813,7 +1831,112 @@ class Checker(ast.NodeVisitor):
             # A new flat, unnamed columns axis
             self._named_columns.discard(df_name)
         else:
-            del self.dfs[df_name]
+            self._untrack(df_name)
+
+    def _aliases(self, name: str) -> list[str]:
+        """
+        The other names bound to the same frame as `name` (`df2 = df`).
+
+        Aliases share one tracker, so in-place changes through any of them
+        (`df2["b"] = 1`, `del df2["a"]`) apply to all.
+        """
+        tracker = self.dfs.get(name)
+        if tracker is None:
+            return []
+        return [n for n, t in self.dfs.items() if t is tracker and n != name]
+
+    def _with_aliases(self, names: set[str]) -> set[str]:
+        """`names` and the aliases of the frames among them."""
+        trackers = {id(t) for n in names if (t := self.dfs.get(n)) is not None}
+        if not trackers:
+            return names
+        return names | {n for n, t in self.dfs.items() if id(t) in trackers}
+
+    def _untrack(self, name: str) -> None:
+        """Stop tracking a frame changed in place in an unknown way, under every name."""
+        for alias in self._aliases(name):
+            del self.dfs[alias]
+        self.dfs.pop(name, None)
+
+    def _unshare(self, name: str) -> "Tracker[Strict] | Tracker[Relaxed]":
+        """
+        The tracker of `name`, made its own when `name` is rebound to a new
+        frame derived from the old one (`df = df[mask]`), so the aliases
+        keep the old frame.
+        """
+        tracker = self.dfs[name]
+        if self._aliases(name):
+            tracker = self.dfs[name] = tracker.copy()
+        return tracker
+
+    def _mark_named(self, flags: set[str], name: str) -> None:
+        """Flag the axis of a frame named in place, under every name."""
+        flags.add(name)
+        flags.update(self._aliases(name))
+
+    def _bind_alias(self, target: str, source: str) -> None:
+        """Make `target` refer to the same object as `source` (`df2 = df`)."""
+        tracker = self.dfs.get(source)
+        if tracker is None:
+            self.dfs.pop(target, None)
+        else:
+            self.dfs[target] = tracker
+        value = self.definitions.get(source, _MISSING)
+        if value is _MISSING:
+            self.definitions.pop(target, None)
+        else:
+            self.definitions[target] = value
+        for flags in (self._named_index, self._named_columns):
+            if source in flags:
+                flags.add(target)
+            else:
+                flags.discard(target)
+
+    def _bind_unpacked(self, target: ast.Tuple | ast.List, value: ast.expr) -> None:
+        """
+        Rebind the names of an unpacking target (`x, y = df, other`).
+
+        Names unpacked from tracked frames in a literal tuple become their
+        aliases; the right-hand side is evaluated before anything is bound
+        (`df, df2 = df2, df` swaps). Other names hold unknown values now.
+        """
+        sources: list[ast.expr | None] = [None] * len(target.elts)
+        if (
+            isinstance(value, (ast.Tuple, ast.List))
+            and len(value.elts) == len(target.elts)
+            and not any(isinstance(e, ast.Starred) for e in value.elts)
+        ):
+            sources = list(value.elts)
+        # (name, (tracker, may have a named index, named columns) or None)
+        bound: list[tuple[str, tuple[Any, bool, bool] | None]] = []
+        for element, source in zip(target.elts, sources, strict=True):
+            if not isinstance(element, ast.Name):
+                names: set[str] = set()
+                _collect_target_names(element, names)
+                bound.extend((name, None) for name in names)
+                continue
+            frame = None
+            if isinstance(source, ast.Name) and source.id in self.dfs:
+                frame = (
+                    self.dfs[source.id],
+                    source.id in self._named_index,
+                    source.id in self._named_columns,
+                )
+            bound.append((element.id, frame))
+        for name, frame in bound:
+            self.definitions.pop(name, None)
+            if frame is None:
+                self.dfs.pop(name, None)
+                continue
+            self.dfs[name] = frame[0]
+            for flags, named in (
+                (self._named_index, frame[1]),
+                (self._named_columns, frame[2]),
+            ):
+                if named:
+                    flags.add(name)
+                else:
+                    flags.discard(name)
 
     def visit_If(self, node: ast.If) -> None:
         """
@@ -1827,21 +1950,24 @@ class Checker(ast.NodeVisitor):
         left out of the merge; see `_branch_exits`. Diagnostics inside a
         branch are reported against that branch's own state.
 
-        Only names mentioned in the branches can change, so only those are
-        saved, restored and merged.
+        Only names mentioned in the branches (and their aliases, which
+        in-place changes affect) can change, so only those are saved,
+        restored and merged.
 
         Args:
             node: The if statement AST node.
         """
         self.visit(node.test)
         branches = (node.body, node.orelse)
-        names = {
-            child.id
-            for branch in branches
-            for stmt in branch
-            for child in ast.walk(stmt)
-            if type(child) is ast.Name
-        }
+        names = self._with_aliases(
+            {
+                child.id
+                for branch in branches
+                for stmt in branch
+                for child in ast.walk(stmt)
+                if type(child) is ast.Name
+            }
+        )
         before = self._save_state(names)
         outcomes = []
         for branch in branches:
@@ -1867,14 +1993,21 @@ class Checker(ast.NodeVisitor):
         )
 
     def _load_state(self, names: set[str], state: _State) -> None:
-        """Make `state` current for `names`, with copies of its trackers."""
+        """
+        Make `state` current for `names`, with copies of its trackers.
+
+        Aliases (names sharing a tracker) share the copy.
+        """
         dfs, definitions, named = self.dfs, self.definitions, self._named_index
         trackers, values, named_names, named_columns_names = state
+        copies: dict[int, Tracker[Strict] | Tracker[Relaxed]] = {}
         for name, tracker in trackers.items():
             if tracker is None:
                 dfs.pop(name, None)
+            elif (copy := copies.get(id(tracker))) is not None:
+                dfs[name] = copy
             else:
-                dfs[name] = tracker.copy()
+                dfs[name] = copies[id(tracker)] = tracker.copy()
         for name, value in values.items():
             if value is _MISSING:
                 definitions.pop(name, None)
@@ -1893,18 +2026,27 @@ class Checker(ast.NodeVisitor):
 
         A frame keeps the union of its columns, if it's tracked in every
         state; `before`'s tracker (the one held before the alternatives
-        diverged) is reused. A definition is kept if it's the same in every
-        state, and an index or columns axis may be named if it may be in any.
+        diverged) is reused. Names stay aliases if they are in every state.
+        A definition is kept if it's the same in every state, and an index
+        or columns axis may be named if it may be in any.
         """
         dfs, definitions, named = self.dfs, self.definitions, self._named_index
         named_columns = self._named_columns
         named -= names
         named_columns -= names
+        # Names by the trackers they have in each state: aliases throughout
+        groups: dict[tuple[int, ...], list[str]] = {}
+        # (state index, tracker id) of names untracked in some state only
+        dropped: set[tuple[int, int]] = set()
         for name in names:
             trackers = [state[0][name] for state in states]
             dfs.pop(name, None)
             if None not in trackers:
-                self._merge_trackers(name, before[0][name], trackers)  # type: ignore[arg-type]
+                groups.setdefault(tuple(map(id, trackers)), []).append(name)
+            else:
+                dropped.update(
+                    (index, id(t)) for index, t in enumerate(trackers) if t is not None
+                )
 
             values = [state[1][name] for state in states]
             definitions.pop(name, None)
@@ -1917,6 +2059,39 @@ class Checker(ast.NodeVisitor):
         for state in states:
             named |= state[2]
             named_columns |= state[3]
+
+        # Names that are aliases in some states only may or may not see each
+        # other's in-place changes afterwards: they stop being tracked. So do
+        # aliases, in some state, of a name that isn't tracked afterwards
+        owners: dict[tuple[int, int], tuple[int, ...]] = {}
+        partial: set[tuple[int, ...]] = set()
+        for key in groups:
+            for index, tracker_id in enumerate(key):
+                owner = owners.setdefault((index, tracker_id), key)
+                if owner != key:
+                    partial.update((owner, key))
+                if (index, tracker_id) in dropped:
+                    partial.add(key)
+        reused: set[int] = set()
+        for key, group in sorted(groups.items(), key=lambda item: min(item[1])):
+            if key in partial:
+                continue
+            # Tracked in every state (see `groups`)
+            outcomes = [t for state in states if (t := state[0][group[0]]) is not None]
+            columns = self._merge_trackers(outcomes)
+            # `before`'s tracker is reused, so the enclosing function scope
+            # can still recognise it (see `_visit_scope`), unless aliases
+            # split up and another group got it
+            base = before[0][group[0]]
+            if base is None or id(base) in reused:
+                base = outcomes[0]
+            if columns is None or base.mode != outcomes[0].mode:
+                # Outcomes of different modes can't be combined
+                continue
+            reused.add(id(base))
+            base.columns = columns
+            for name in group:
+                dfs[name] = base
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
         """Visit a for loop; see `_visit_loop_body`."""
@@ -1979,6 +2154,7 @@ class Checker(ast.NodeVisitor):
         if names.isdisjoint(self.dfs):
             # Loops that don't mention a tracked frame can't widen one
             return
+        names = self._with_aliases(names)
         node_ids = {id(child) for child in nodes}
         current = self._save_state(names)
         self._loop_depth += 1
@@ -2191,28 +2367,23 @@ class Checker(ast.NodeVisitor):
             live.append(before)
         self._merge_states(names, before, live or [state for _, state in outcomes])
 
+    @staticmethod
     def _merge_trackers(
-        self,
-        name: str,
-        original: "Tracker[Strict] | Tracker[Relaxed] | None",
         trackers: "list[Tracker[Strict] | Tracker[Relaxed]]",
-    ) -> None:
+    ) -> dict[Label, set[Label]] | None:
         """
-        Track `name` with the union of its branch outcomes `trackers`.
+        The union of the columns of a frame's branch outcomes `trackers`.
 
-        The tracker held before the `if` is kept when there is one, so the
-        enclosing function scope can still recognise it (see `_visit_scope`).
-        Outcomes of different modes can't be combined; the frame is dropped.
+        Outcomes of different modes can't be combined (None): the frame is
+        dropped.
         """
-        base = original if original is not None else trackers[0]
-        if any(tracker.mode != base.mode for tracker in trackers):
-            return
+        if any(tracker.mode != trackers[0].mode for tracker in trackers):
+            return None
         merged: dict[Label, set[Label]] = {}
         for tracker in trackers:
             for column, dependencies in tracker.columns.items():
                 merged.setdefault(column, set()).update(dependencies)
-        base.columns = merged
-        self.dfs[name] = base
+        return merged
 
     def visit_Expr(self, node: ast.Expr) -> None:
         """
@@ -2225,7 +2396,7 @@ class Checker(ast.NodeVisitor):
             node: The expression statement AST node.
         """
         if (name := self._inplace_index_naming(node.value)) is not None:
-            self._named_index.add(name)
+            self._mark_named(self._named_index, name)
         self._try_dataframe_method(node.value, target=None)
         self._apply_inplace_axis_rename(node.value)
         self.generic_visit(node)
@@ -2241,14 +2412,14 @@ class Checker(ast.NodeVisitor):
             case ast.Call(
                 func=ast.Attribute(value=ast.Name(id=name), attr="rename_axis")
             ):
-                self._named_columns.add(name)
+                self._mark_named(self._named_columns, name)
             case ast.Call(
                 func=ast.Attribute(
                     value=ast.Attribute(value=ast.Name(id=name), attr="columns"),
                     attr="set_names" | "rename",
                 )
             ):
-                self._named_columns.add(name)
+                self._mark_named(self._named_columns, name)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         """
@@ -2288,10 +2459,10 @@ class Checker(ast.NodeVisitor):
         # df.index = ..., df.index.name = ...: the index may now be named
         for target in node.targets:
             if (name := _index_attribute_root(target)) is not None:
-                self._named_index.add(name)
+                self._mark_named(self._named_index, name)
             # df.columns.name = ...: melt names its variable column after it
             if (name := _columns_axis_root(target)) is not None:
-                self._named_columns.add(name)
+                self._mark_named(self._named_columns, name)
 
         # Label-based indexer assignment: df.loc[rows, "col"] = v, df.at[i, "col"] = v
         if indexer_targets := [t for t in node.targets if _indexer_target(t)]:
@@ -2306,6 +2477,30 @@ class Checker(ast.NodeVisitor):
             self.generic_visit(node)
             for target in columns_targets:
                 self._apply_columns_assignment(target, node.value)
+            return
+
+        # a = b = value: bind `a`, then make `b` the same object
+        if len(node.targets) > 1 and all(
+            isinstance(target, ast.Name) for target in node.targets
+        ):
+            first, *rest = node.targets
+            single = ast.Assign(targets=[first], value=node.value)
+            self._visit_assign(ast.copy_location(single, node))
+            for target in rest:
+                assert isinstance(target, ast.Name) and isinstance(first, ast.Name)
+                self.visit(target)
+                self._bind_alias(target.id, first.id)
+            return
+
+        # An alias: df2 = df is the same object as df
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.dfs
+        ):
+            self._bind_alias(node.targets[0].id, node.value.id)
+            self.generic_visit(node)
             return
 
         # Try DataFrame creation first
@@ -2352,6 +2547,8 @@ class Checker(ast.NodeVisitor):
             ):
                 del self.dfs[var_name]
             elif var_name in self.dfs:
+                # A new object (df = df[mask]): its aliases keep the old one
+                self._unshare(var_name)
                 # e.g. df = df.set_index("a"): still tracked, index now named
                 if self._index_may_be_named(node.value):
                     self._named_index.add(var_name)
@@ -2363,6 +2560,8 @@ class Checker(ast.NodeVisitor):
             node.targets[0], (ast.Tuple, ast.List)
         ):
             self._apply_unpacked_column_assignment(node.targets[0])
+            # ... or names: df, df2 = df2, df
+            self._bind_unpacked(node.targets[0], node.value)
             return self.generic_visit(node)
 
         # Handle column assignments: df['col'] = expr or df[['a', 'b']] = expr
