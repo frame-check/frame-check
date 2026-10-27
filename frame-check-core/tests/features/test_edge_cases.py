@@ -4,6 +4,105 @@ import pandas as pd
 import pytest
 from frame_check_core.checker import Checker
 
+# --- EC-1: MultiIndex columns ---
+
+
+@pytest.mark.support(code="#EC-1")
+def test_ec_1_multiindex_columns():
+    """Assigning MultiIndex columns replaces the flat schema.
+
+    Hierarchical labels aren't modeled, so the frame stops being tracked:
+    reads by top-level label, by full tuple or level by level are not
+    reported, and neither are the old flat names.
+    """
+    code = """
+import pandas as pd
+df = pd.DataFrame({'a': [1], 'b': [2], 'c': [3]})
+df.columns = pd.MultiIndex.from_tuples([('A', 'one'), ('A', 'two'), ('B', 'one')])
+df['A']
+df[('A', 'one')]
+df['A', 'two']
+df['A']['one']
+df.loc[:, ('B', 'one')]
+df['B'] = df['A']['one'] * 2
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
+@pytest.mark.support(code="#EC-1-1")
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "df.columns = pd.MultiIndex.from_tuples([('A', 'x'), ('B', 'y')])",
+        "df.columns = pd.MultiIndex.from_product([['A'], ['x', 'y']])",
+        "df.columns = pd.MultiIndex.from_arrays([['A', 'B'], ['x', 'y']])",
+        "df.columns = pd.MultiIndex(levels=[['A'], ['x', 'y']], codes=[[0, 0], [0, 1]])",
+        "df.columns = MultiIndex.from_tuples([('A', 'x'), ('B', 'y')])",
+        "df.columns = [('A', 'x'), ('B', 'y')]",
+        "df.columns = columns",
+        "df = df.set_axis(pd.MultiIndex.from_tuples([('A', 'x'), ('B', 'y')]), axis=1)",
+        "df = df.set_axis([('A', 'x'), ('B', 'y')], axis='columns')",
+    ],
+)
+def test_ec_1_1_multiindex_constructors_stop_tracking(assignment: str):
+    code = f"""
+import pandas as pd
+from pandas import MultiIndex
+df = pd.DataFrame({{'a': [1], 'b': [2]}})
+columns = pd.MultiIndex.from_tuples([('A', 'x'), ('B', 'y')])
+{assignment}
+df['A']
+df[('A', 'x')]
+df['A']['x']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
+@pytest.mark.support(code="#EC-1-2")
+@pytest.mark.parametrize(
+    "creation",
+    [
+        "df = pd.DataFrame([[1, 2]], columns=pd.MultiIndex.from_tuples([('A', 'x'), ('A', 'y')]))",
+        "df = pd.DataFrame({('A', 'x'): [1], ('A', 'y'): [2]})",
+    ],
+)
+def test_ec_1_2_frames_created_with_multiindex_columns_are_not_tracked(creation: str):
+    code = f"""
+import pandas as pd
+{creation}
+df['A']
+df['A']['x']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
+@pytest.mark.support(code="#EC-1-3")
+@pytest.mark.parametrize(
+    "block",
+    [
+        "if flag:\n    df.columns = pd.MultiIndex.from_tuples([('A', 'x'), ('B', 'y')])",
+        "def f():\n    df.columns = pd.MultiIndex.from_tuples([('A', 'x'), ('B', 'y')])",
+    ],
+)
+def test_ec_1_3_multiindex_assigned_in_a_branch_or_function(block: str):
+    """The columns may or may not be a MultiIndex afterwards: untracked."""
+    code = f"""
+import pandas as pd
+df = pd.DataFrame({{'a': [1], 'b': [2]}})
+{block}
+df['A']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert len(fc.diagnostics) == 0
+
+
 # --- EC-2: Rename operation ---
 
 
