@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import ClassVar, Union
 
 from ..diagnostic import IllegalAccess
+from ..labels import Label, literal_label
 
 
 class _Unknown:
@@ -20,7 +21,7 @@ class ColumnLambda:
     `columns` are the labels the lambda reads from its argument, in order.
     """
 
-    columns: tuple[str, ...]
+    columns: tuple[Label, ...]
 
 
 Result = Union[
@@ -87,6 +88,9 @@ def get_value(
             return result
 
         case ast.List(elts=elts) | ast.Tuple(elts=elts):
+            if any(isinstance(elt, ast.Starred) for elt in elts):
+                # [*names, "A"]: the elements can't be known
+                return Unknown
             elements = []
             for elt in elts:
                 parsed_elt = get_value(elt, definitions, frames)
@@ -123,14 +127,16 @@ def get_value(
             return Unknown
 
 
-def _lambda_columns(body: ast.expr, param: str) -> tuple[str, ...]:
+def _lambda_columns(body: ast.expr, param: str) -> tuple[Label, ...]:
     """Collect the column labels read as `param["col"]` inside a lambda body."""
-    columns: list[str] = []
+    columns: list[Label] = []
     for child in ast.walk(body):
         match child:
-            case ast.Subscript(
-                value=ast.Name(id=name), slice=ast.Constant(value=str(column))
-            ) if name == param and column not in columns:
+            case ast.Subscript(value=ast.Name(id=name), slice=key) if (
+                name == param
+                and (column := literal_label(key)) is not None
+                and column not in columns
+            ):
                 columns.append(column)
     return tuple(columns)
 
@@ -176,7 +182,7 @@ def idx_or_key(
     return Unknown
 
 
-PDFuncResult = tuple[set[str] | None, IllegalAccess | None]
+PDFuncResult = tuple[set[Label] | None, IllegalAccess | None]
 PDFunc = Callable[[list[Result], dict[str, Result]], PDFuncResult]
 PDMethodResult = tuple["DF | None", IllegalAccess | None]
 
@@ -225,8 +231,8 @@ class PDMethod:
 
 # (updated, returned, error); updated is None when the call changes the frame
 # in place in a way that can't be determined statically
-DFFuncResult = tuple[set[str] | None, set[str] | None, IllegalAccess | None]
-DFFunc = Callable[[set[str], list[Result], dict[str, Result]], DFFuncResult]
+DFFuncResult = tuple[set[Label] | None, set[Label] | None, IllegalAccess | None]
+DFFunc = Callable[[set[Label], list[Result], dict[str, Result]], DFFuncResult]
 DFMethodResult = tuple["DF | None", "DF | None", IllegalAccess | None]
 
 
@@ -235,8 +241,8 @@ class DF:
 
     func_registry: ClassVar[dict[str, DFFunc]] = {}
 
-    def __init__(self, columns: Iterable[str], label: str | None = None):
-        self.columns: set[str] = set(columns)
+    def __init__(self, columns: Iterable[Label], label: str | None = None):
+        self.columns: set[Label] = set(columns)
         # How the frame is referred to in diagnostics, e.g. 'df'
         self.label = label
 

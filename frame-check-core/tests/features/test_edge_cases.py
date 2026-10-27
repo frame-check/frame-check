@@ -533,3 +533,89 @@ df['C']
     fc = Checker.check(code)
     assert set(fc.dfs["df"].columns.keys()) == {"A", "B", "C"}
     assert len(fc.diagnostics) == 0
+
+
+# --- EC-11: Non-string column labels ---
+
+
+@pytest.mark.support(code="#EC-11")
+def test_ec_11_integer_dict_keys():
+    """pd.DataFrame({0: [1], 1: [2]}): 0 and '0' are different columns"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({0: [1], 1: [2]})
+df[0]
+df[[0, 1]]
+df[2]
+df['0']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {0, 1}
+    assert [d.message.splitlines()[0] for d in fc.diagnostics] == [
+        "Column 2 does not exist on DataFrame 'df'.",
+        "Column '0' does not exist on DataFrame 'df'.",
+    ]
+
+
+@pytest.mark.support(code="#EC-11")
+def test_ec_11_positional_data():
+    """pd.DataFrame([[1, 2], [3, 4]]) has columns 0 and 1"""
+    code = """
+import pandas as pd
+df = pd.DataFrame([[1, 2], [3, 4]])
+df[0] + df[1]
+s = pd.DataFrame([1, 2, 3])
+s[0]
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {0, 1}
+    assert set(fc.dfs["s"].columns) == {0}
+    assert fc.diagnostics == []
+
+
+@pytest.mark.support(code="#EC-11")
+def test_ec_11_columns_set_to_integers():
+    """df.columns = [0, 1]"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'A': [1], 'B': [2]})
+df.columns = [0, 1]
+df[1]
+df['A']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {0, 1}
+    assert len(fc.diagnostics) == 1
+    assert fc.diagnostics[0].message.startswith("Column 'A' does not exist")
+
+
+@pytest.mark.support(code="#EC-11")
+def test_ec_11_read_csv_without_header():
+    """pd.read_csv(..., header=None, usecols=[0, 2]) keeps the positions as labels"""
+    code = """
+import pandas as pd
+df = pd.read_csv('file.csv', header=None, usecols=[0, 2])
+df[0]
+df[2]
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {0, 2}
+    assert fc.diagnostics == []
+
+
+@pytest.mark.support(code="#EC-11")
+def test_ec_11_integer_column_assignment():
+    """df[0] = ..., df['total'] = df[0] + df[1]"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'A': [1]})
+df[0] = 1
+df[1] = df[0] * 2
+df['total'] = df[0] + df[5]
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {"A", 0, 1}
+    assert len(fc.diagnostics) == 1
+    assert fc.diagnostics[0].message.startswith(
+        "Cannot assign to df['total']: column 5 does not exist."
+    )

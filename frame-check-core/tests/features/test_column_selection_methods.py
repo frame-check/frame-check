@@ -3,6 +3,7 @@
 import pandas as pd
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 
 
 def _pandas_columns(expr: str) -> set[str]:
@@ -10,7 +11,7 @@ def _pandas_columns(expr: str) -> set[str]:
     return set(eval(expr, {"df": df}).columns)
 
 
-def _checker_columns(expr: str) -> set[str] | None:
+def _checker_columns(expr: str) -> set[Label] | None:
     code = f"""
 import pandas as pd
 df = pd.DataFrame({{"A": [1], "B": [2], "AB": [3]}})

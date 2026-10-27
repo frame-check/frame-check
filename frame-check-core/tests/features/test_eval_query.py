@@ -6,6 +6,7 @@ the checker. Every diagnostic must correspond to an error pandas really raises.
 
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 from pandas.errors import UndefinedVariableError
 
 SETUP = """
@@ -24,7 +25,7 @@ def _pandas_namespace(code: str) -> dict:
     return namespace
 
 
-def _tracked(code: str, name: str) -> set[str] | None:
+def _tracked(code: str, name: str) -> set[Label] | None:
     fc = Checker.check(SETUP + code)
     assert fc.diagnostics == []
     tracker = fc.dfs.get(name)

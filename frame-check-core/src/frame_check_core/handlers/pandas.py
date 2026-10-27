@@ -1,3 +1,4 @@
+from ..labels import Label, is_label
 from .dataframe import (
     MELT_PARAMS,
     MERGE_PARAMS,
@@ -19,7 +20,7 @@ def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResul
     if len(args) > 2 or "columns" in keywords:
         columns_arg = idx_or_key(args, keywords, idx=2, key="columns")
         if columns_arg is not None:
-            labels = _string_list(columns_arg)
+            labels = _labels(columns_arg)
             return (set(labels) if labels is not None else None), None
 
     if not args and "data" not in keywords:
@@ -33,8 +34,8 @@ def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResul
             return set(data.columns), None
         case dict():
             return _dict_columns(data), None
-        case list():
-            columns: set[str] = set()
+        case list() if any(isinstance(item, dict) for item in data):
+            columns: set[Label] = set()
             for item in data:
                 if not isinstance(item, dict):
                     return None, None
@@ -42,6 +43,8 @@ def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResul
                     return None, None
                 columns |= item_columns
             return columns, None
+        case list():
+            return _positional_columns(data), None
         case _:
             return None, None
 
@@ -59,13 +62,25 @@ def pd_read_csv_and_excel(
             return {usecols}, None
         case list():
             # Flatten and resolve variables (if a variable is a list, expand it)
-            cols = set()
+            cols: set[Label] = set()
             for col in usecols:
-                if isinstance(col, str):
+                if isinstance(col, list):
+                    cols.update(x for x in col if is_label(x))
+                elif is_label(col):
                     cols.add(col)
-                elif isinstance(col, list):
-                    cols.update(x for x in col if isinstance(x, str))
-            return cols, None
+            if all(isinstance(col, str) for col in cols):
+                return cols, None
+            # Integers select columns by position: without a header row
+            # (header=None, no names=) they keep their position as label;
+            # otherwise the selected names aren't known
+            if (
+                keywords.get("header", Unknown) is None
+                and "names" not in keywords
+                and UNPACKED not in keywords
+                and all(isinstance(col, int) for col in cols)
+            ):
+                return cols, None
+            return None, None
         case _:
             return None, None
 
@@ -84,8 +99,8 @@ def pd_read_parquet(args: list[Result], keywords: dict[str, Result]) -> PDFuncRe
     columns = idx_or_key(args, keywords, key="columns")
     match columns:
         case list():
-            cols = {col for col in columns if isinstance(col, str)}
-            return cols, None
+            labels = _labels(columns)
+            return (set(labels) if labels is not None else None), None
         case _:
             # No columns specified - all columns loaded but we don't know which
             return None, None
@@ -126,24 +141,42 @@ def pd_concat(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
     return None, None
 
 
-def _dict_columns(data: dict) -> set[str] | None:
+def _dict_columns(data: dict) -> set[Label] | None:
     """
     Column labels from the keys of a dict of columns.
 
-    None when a key can't be resolved (a variable we don't know, or a tuple
-    key creating MultiIndex columns): the columns are then unknown.
+    None when a key isn't a supported label (a variable we don't know, a
+    tuple key creating MultiIndex columns, a float, None or a bool): the
+    columns are then unknown.
     """
-    if any(key is Unknown for key in data):
+    if not all(is_label(key) for key in data):
         return None
-    return {key for key in data if isinstance(key, str)}
+    return set(data)
 
 
-def _string_list(value: Result) -> list[str] | None:
-    """Return `value` as a list of column names if it is one, else None."""
-    if isinstance(value, str):
+def _labels(value: Result) -> list[Label] | None:
+    """Return `value` as a list of column labels if it is one, else None."""
+    if is_label(value):
         return [value]
-    if isinstance(value, list) and all(isinstance(v, str) for v in value):
-        return [v for v in value if isinstance(v, str)]
+    if isinstance(value, list) and all(is_label(v) for v in value):
+        return [v for v in value if is_label(v)]
+    return None
+
+
+def _positional_columns(rows: list[Result]) -> set[Label] | None:
+    """
+    Columns of a frame built from a list of rows without `columns=`.
+
+    pandas numbers them 0..n-1 (a RangeIndex), where n is the length of the
+    longest row: `pd.DataFrame([[1, 2], [3, 4]])` has columns 0 and 1. A list
+    of scalars is a single column 0. None when a row isn't a literal list or
+    tuple (a variable, an array, a Series), since its length isn't known.
+    """
+    if all(isinstance(row, list) for row in rows):
+        width = max((len(row) for row in rows if isinstance(row, list)), default=0)
+        return set(range(width))
+    if all(is_label(row) or isinstance(row, bool) for row in rows):
+        return {0}
     return None
 
 
@@ -159,7 +192,7 @@ def pd_dataframe_from_dict(
         return _dict_columns(data), None
     if orient == "index":
         # Keys become the index; columns come from columns= if given
-        labels = _string_list(idx_or_key(args, keywords, idx=3, key="columns"))
+        labels = _labels(idx_or_key(args, keywords, idx=3, key="columns"))
         return (set(labels) if labels is not None else None), None
     return None, None
 
@@ -171,18 +204,21 @@ def pd_dataframe_from_records(
     """Handle pd.DataFrame.from_records(data, index, exclude, columns, ...)."""
     data = idx_or_key(args, keywords, idx=0, key="data")
     if "columns" in keywords or len(args) > 3:
-        labels = _string_list(idx_or_key(args, keywords, idx=3, key="columns"))
+        labels = _labels(idx_or_key(args, keywords, idx=3, key="columns"))
         if labels is None:
             return None, None
         columns = set(labels)
     elif isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
-        columns = {
-            k
-            for row in data
-            if isinstance(row, dict)
-            for k in row
-            if isinstance(k, str)
-        }
+        columns = set()
+        for row in data:
+            if not isinstance(row, dict) or (keys := _dict_columns(row)) is None:
+                return None, None
+            columns |= keys
+    elif isinstance(data, list) and data and all(isinstance(r, list) for r in data):
+        # Tuples (or lists) of values: columns numbered by position
+        if (positions := _positional_columns(data)) is None:
+            return None, None
+        columns = positions
     else:
         return None, None
 
@@ -192,7 +228,7 @@ def pd_dataframe_from_records(
             if value is None:
                 continue
             # exclude= drops columns; index= moves a column into the index
-            labels = _string_list(value)
+            labels = _labels(value)
             if labels is None:
                 return None, None
             columns -= set(labels)
@@ -221,7 +257,7 @@ def pd_get_dummies(args: list[Result], keywords: dict[str, Result]) -> PDFuncRes
     if not isinstance(columns, list):
         # A string raises TypeError; no columns= encodes the text columns
         return None, None
-    labels = [c for c in columns if isinstance(c, str)]
+    labels = [c for c in columns if is_label(c)]
     return None, reshape_error(data.columns, data.label, labels)
 
 
@@ -291,7 +327,7 @@ def pd_json_normalize(args: list[Result], keywords: dict[str, Result]) -> PDFunc
     records = [data] if isinstance(data, dict) else data
     if not isinstance(records, list):
         return None, None
-    columns: set[str] = set()
+    columns: set[Label] = set()
     for record in records:
         if not isinstance(record, dict):
             return None, None
@@ -306,7 +342,7 @@ def _flatten_record(
     sep: str,
     level: int,
     max_level: int | None,
-    columns: set[str],
+    columns: set[Label],
 ) -> bool:
     """
     Add the flattened column names of `record` to `columns`.

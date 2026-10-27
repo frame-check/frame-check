@@ -1,6 +1,8 @@
 from collections.abc import Iterable
 from functools import cache
 
+from frame_check_core.labels import Label
+
 
 @cache
 def jaro_winkler(s1: str, s2: str) -> float:
@@ -51,12 +53,15 @@ def jaro_winkler(s1: str, s2: str) -> float:
     return jaro + 0.1 * prefix * (1 - jaro)
 
 
-def zero_deps_jaro_winkler(target_col: str, existing_cols: Iterable[str]) -> str | None:
+def zero_deps_jaro_winkler(
+    target_col: Label, existing_cols: Iterable[Label]
+) -> Label | None:
     if not existing_cols:
         return None
 
+    # Labels are compared as text, so `'0'` suggests column `0` and vice versa
     jw_distances_dict = {
-        col: abs(jaro_winkler(target_col, col)) for col in existing_cols
+        col: abs(jaro_winkler(str(target_col), str(col))) for col in existing_cols
     }
 
     if jw_distances_dict.values():

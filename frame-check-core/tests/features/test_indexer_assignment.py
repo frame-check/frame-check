@@ -2,6 +2,7 @@
 
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 
 SETUP = """
 import pandas as pd
@@ -9,7 +10,7 @@ df = pd.DataFrame({"A": [1, -1], "B": [2, 3]})
 """
 
 
-def _columns_after(stmt: str) -> set[str] | None:
+def _columns_after(stmt: str) -> set[Label] | None:
     fc = Checker.check(SETUP + stmt + "\n")
     tracker = fc.dfs.get("df")
     return None if tracker is None else set(tracker.columns)

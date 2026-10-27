@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 
 CSV_TEST_FILE = (Path(__file__).parent.parent / "data" / "csv_file.csv").as_posix()
 
@@ -206,7 +207,7 @@ def _pandas_columns(expr: str) -> set[str]:
     return set(eval(expr, namespace).columns)
 
 
-def _checker_columns(expr: str) -> set[str] | None:
+def _checker_columns(expr: str) -> set[Label] | None:
     code = f"""
 import numpy as np
 import pandas as pd

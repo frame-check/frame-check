@@ -564,15 +564,16 @@ df2["anything"]
     assert checker.diagnostics == []
 
 
-def test_non_string_keys_still_track_string_columns():
-    """Integer labels can't be read as df["..."], so only strings matter."""
+def test_integer_keys_are_tracked_with_string_columns():
+    """Integer labels are columns too, distinct from their string form."""
     code = """
 import pandas as pd
 df = pd.DataFrame({0: [1], "b": [2]})
+df[0]
 df["c"]
 """
     checker = Checker.check(code)
-    assert set(checker.dfs["df"].columns) == {"b"}
+    assert set(checker.dfs["df"].columns) == {0, "b"}
     assert len(checker.diagnostics) == 1
 
 

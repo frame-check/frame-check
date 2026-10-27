@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 from typing_extensions import TypeIs
 
+from frame_check_core.labels import Label
+
 
 def is_name(node: ast.expr) -> TypeIs[ast.Name]:
     """
@@ -134,7 +136,8 @@ class ColumnRef:
     Attributes:
         node: The original `ast.Subscript` node for location tracking.
         df_name: The name of the DataFrame variable (e.g., 'df').
-        col_names: List of column names being accessed (e.g., ['A'] or ['a', 'b']).
+        col_names: List of column labels being accessed (e.g., ['A'], ['a', 'b']
+            or [0]).
 
     Example:
         For the expression `df['amount']`:
@@ -150,4 +153,4 @@ class ColumnRef:
 
     node: ast.Subscript
     df_name: str
-    col_names: list[str]
+    col_names: list[Label]

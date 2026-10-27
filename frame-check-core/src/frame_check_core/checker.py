@@ -41,6 +41,7 @@ from frame_check_core.extractors import extract, extract_single_column_ref
 # Ensure pandas and dataframe handlers are registered
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
 from frame_check_core.handlers.models import DF, PD, Result, get_result
+from frame_check_core.labels import Label, is_label, literal_label
 from frame_check_core.tracker import Relaxed, Strict, Tracker
 
 # Marks a name that has no definition (None is a valid definition)
@@ -189,13 +190,13 @@ def _collect_target_names(target: ast.expr, names: set[str]) -> None:
             _collect_target_names(value, names)
 
 
-def _constant_strs(elts: list[ast.expr]) -> list[str] | None:
-    """Return the values of a non-empty list of string constants, else None."""
+def _constant_labels(elts: list[ast.expr]) -> list[Label] | None:
+    """Return the values of a non-empty list of literal labels, else None."""
     values = []
     for elt in elts:
-        if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+        if (label := literal_label(elt)) is None:
             return None
-        values.append(elt.value)
+        values.append(label)
     return values or None
 
 
@@ -487,6 +488,16 @@ def _literal_strs(expr: ast.expr) -> list[str] | None:
     return None
 
 
+def _literal_labels(expr: ast.expr) -> list[Label] | None:
+    """The labels of a literal list/tuple/set of labels (`[0, "A"]`)."""
+    match expr:
+        case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
+            values = [label for e in elts if (label := literal_label(e)) is not None]
+            if len(values) == len(elts):
+                return values
+    return None
+
+
 def _str_predicate(
     method: str, args: list[ast.expr], keywords: list[ast.keyword]
 ) -> Callable[[str], bool] | None:
@@ -548,13 +559,15 @@ def _selects_rows(key: ast.expr) -> bool:
     return False
 
 
-def _column_mask(mask: ast.expr, frame: str, columns: set[str]) -> set[str] | None:
+def _column_mask(mask: ast.expr, frame: str, columns: set[Label]) -> set[Label] | None:
     """
     The columns a boolean mask over `frame.columns` keeps.
 
-    Understands comparisons with a string (`df.columns != "A"`),
+    Understands comparisons with a label (`df.columns != "A"`, `== 0`),
     `df.columns.isin([...])`, `df.columns.str.startswith/endswith/contains`
-    with literal arguments, and `~`, `&`, `|`, `^` of those.
+    with literal arguments, and `~`, `&`, `|`, `^` of those. The `.str`
+    methods are only evaluated when every label is a string: pandas gives NaN
+    for other labels (which `.loc` rejects), or raises if none is a string.
 
     The mask is evaluated on the tracked columns, so if those are a
     superset of the real ones (e.g. after an if/else), so is the result.
@@ -591,19 +604,17 @@ def _column_mask(mask: ast.expr, frame: str, columns: set[str]) -> set[str] | No
         ):
             if is_columns(right):
                 left, right = right, left
-            if not is_columns(left) or not (
-                isinstance(right, ast.Constant) and isinstance(right.value, str)
-            ):
+            label = literal_label(right)
+            if not is_columns(left) or label is None:
                 return None
-            label = right.value
             if isinstance(op, ast.Eq):
                 return {c for c in columns if c == label}
             return {c for c in columns if c != label}
         case ast.Call(
             func=ast.Attribute(value=values, attr="isin"), args=[arg], keywords=[]
         ) if is_columns(values):
-            labels = _literal_strs(arg)
-            if labels is None or isinstance(arg, ast.Constant):
+            labels = _literal_labels(arg)
+            if labels is None:
                 return None
             return columns & set(labels)
         case ast.Call(
@@ -616,7 +627,10 @@ def _column_mask(mask: ast.expr, frame: str, columns: set[str]) -> set[str] | No
             predicate = _str_predicate(method, args, keywords)
             if predicate is None:
                 return None
-            return {c for c in columns if predicate(c)}
+            strs = {c for c in columns if isinstance(c, str)}
+            if len(strs) != len(columns):
+                return None
+            return {c for c in strs if predicate(c)}
     return None
 
 
@@ -661,7 +675,7 @@ class Checker(ast.NodeVisitor):
         self._skip_subscripts: set[int] = set()
         # _eval_frame results by node id, so each expression's diagnostics
         # are reported once however many code paths evaluate it
-        self._frames: dict[int, tuple[str, set[str]] | None] = {}
+        self._frames: dict[int, tuple[str, set[Label]] | None] = {}
         # Method calls already run through a handler (see visit_Call)
         self._evaluated_calls: set[int] = set()
         self.diagnostics: list[diagnostic.Diagnostic] = []
@@ -1021,7 +1035,7 @@ class Checker(ast.NodeVisitor):
 
     def _call_pandas(
         self, call: ast.Call, label: str, function_name: str
-    ) -> set[str] | None:
+    ) -> set[Label] | None:
         """
         Run the registered handler for a pandas function call.
 
@@ -1065,7 +1079,7 @@ class Checker(ast.NodeVisitor):
         return None if created_df is None else created_df.columns
 
     def _call_method(
-        self, label: str, columns: Iterable[str], call: ast.Call, method_name: str
+        self, label: str, columns: Iterable[Label], call: ast.Call, method_name: str
     ) -> tuple[DF, DF | None, DF | None] | None:
         """
         Run the registered handler for `method_name` on a frame's columns.
@@ -1131,7 +1145,7 @@ class Checker(ast.NodeVisitor):
         frame = self._eval_frame(expr)
         return None if frame is None else DF(frame[1], label=frame[0])
 
-    def _eval_frame(self, expr: ast.expr) -> tuple[str, set[str]] | None:
+    def _eval_frame(self, expr: ast.expr) -> tuple[str, set[Label]] | None:
         """
         Evaluate the columns of a DataFrame-valued expression.
 
@@ -1154,7 +1168,7 @@ class Checker(ast.NodeVisitor):
         frame = self._frames[key] = self._eval_frame_uncached(expr)
         return frame
 
-    def _eval_frame_uncached(self, expr: ast.expr) -> tuple[str, set[str]] | None:
+    def _eval_frame_uncached(self, expr: ast.expr) -> tuple[str, set[Label]] | None:
         """Evaluate `expr` without the cache; see `_eval_frame`."""
         match expr:
             case ast.Name(id=name):
@@ -1210,7 +1224,7 @@ class Checker(ast.NodeVisitor):
                         return self._select(frame, elts, expr, ".loc[...]")
                     case ast.Slice(lower=None, upper=None, step=None):
                         return f"{frame[0]}.loc[...]", frame[1]
-                    case ast.Constant(value=str()):
+                    case ast.Constant() if literal_label(col_selector) is not None:
                         # df.loc[rows, "A"]: a Series, but "A" must exist.
                         # Unless `rows` may be a scalar: with a MultiIndex,
                         # df.loc["x", "A"] is the row ("x", "A")
@@ -1229,21 +1243,21 @@ class Checker(ast.NodeVisitor):
 
     def _select(
         self,
-        frame: tuple[str, set[str]],
+        frame: tuple[str, set[Label]],
         elts: list[ast.expr],
         node: ast.expr,
         suffix: str,
-    ) -> tuple[str, set[str]] | None:
+    ) -> tuple[str, set[Label]] | None:
         """
         Select the columns listed in `elts` from `frame`.
 
         Selecting unknown labels raises KeyError, so they are reported.
 
         Returns:
-            The selected frame, or None if the labels aren't all string
-            constants.
+            The selected frame, or None if the labels aren't all literal
+            labels.
         """
-        col_names = _constant_strs(elts)
+        col_names = _constant_labels(elts)
         if col_names is None:
             return None
         label, columns = frame
@@ -1260,7 +1274,9 @@ class Checker(ast.NodeVisitor):
             )
         return f"{label}{suffix}", set(col_names)
 
-    def _bind_frame(self, target: str, value: ast.expr, columns: Iterable[str]) -> None:
+    def _bind_frame(
+        self, target: str, value: ast.expr, columns: Iterable[Label]
+    ) -> None:
         """
         Bind the columns of a DataFrame-valued expression to `target`.
 
@@ -1525,7 +1541,7 @@ class Checker(ast.NodeVisitor):
                 return False
 
         tracker = None
-        columns: Iterable[str]
+        columns: Iterable[Label]
         if isinstance(source, ast.Name):
             tracker = self.dfs.get(source.id)
             if tracker is None:
@@ -1622,15 +1638,11 @@ class Checker(ast.NodeVisitor):
             return
 
         labels = get_result(key, self.definitions)
-        if isinstance(labels, str):
+        if is_label(labels):
             labels = [labels]
-        if (
-            isinstance(labels, list)
-            and labels
-            and all(isinstance(c, str) for c in labels)
-        ):
+        if isinstance(labels, list) and labels and all(is_label(c) for c in labels):
             for column in labels:
-                if isinstance(column, str):
+                if is_label(column):
                     tracker.try_add(column)
         elif not _references_name(key, df_name):
             del self.dfs[df_name]
@@ -1657,11 +1669,11 @@ class Checker(ast.NodeVisitor):
             return
 
         labels = get_result(col_selector, self.definitions)
-        if isinstance(labels, str):
+        if is_label(labels):
             labels = [labels]
-        if isinstance(labels, list) and all(isinstance(c, str) for c in labels):
+        if isinstance(labels, list) and all(is_label(c) for c in labels):
             for column in labels:
-                if isinstance(column, str):
+                if is_label(column):
                     tracker.try_add(column)
         elif not _references_name(col_selector, df_name):
             del self.dfs[df_name]
@@ -1685,8 +1697,8 @@ class Checker(ast.NodeVisitor):
             return
 
         names = get_result(value, self.definitions)
-        if isinstance(names, list) and all(isinstance(n, str) for n in names):
-            tracker.set_columns({n for n in names if isinstance(n, str)})
+        if isinstance(names, list) and all(is_label(n) for n in names):
+            tracker.set_columns({n for n in names if is_label(n)})
             # A new flat, unnamed columns axis
             self._named_columns.discard(df_name)
         else:
@@ -1922,7 +1934,7 @@ class Checker(ast.NodeVisitor):
         base = original if original is not None else trackers[0]
         if any(tracker.mode != base.mode for tracker in trackers):
             return
-        merged: dict[str, set[str]] = {}
+        merged: dict[Label, set[Label]] = {}
         for tracker in trackers:
             for column, dependencies in tracker.columns.items():
                 merged.setdefault(column, set()).update(dependencies)
@@ -2110,10 +2122,15 @@ class Checker(ast.NodeVisitor):
 
         # Try to add the first column with dependencies, report error if missing
         if missing := tracker.try_add(target_ref.col_names[0], depends_on=read_cols):
+            write_cols = target_ref.col_names
             self._report(
                 target_ref.df_name,
                 diagnostic.wrong_assignment(
-                    write_col=", ".join(target_ref.col_names),
+                    write_col=(
+                        write_cols[0]
+                        if len(write_cols) == 1
+                        else ", ".join(map(str, write_cols))
+                    ),
                     missing_cols=missing,
                     write_node=target_ref.node,
                     df_name=target_ref.df_name,
@@ -2170,11 +2187,8 @@ class Checker(ast.NodeVisitor):
         Args:
             node: The subscript AST node whose value is a call.
         """
-        match node.slice:
-            case ast.Constant(value=str(col_name)):
-                pass
-            case _:
-                return
+        if (col_name := literal_label(node.slice)) is None:
+            return
 
         frame = self._eval_frame(node.value)
         if frame is None:
@@ -2248,7 +2262,8 @@ class Checker(ast.NodeVisitor):
         if len(ref.col_names) != 1:
             return self.generic_visit(node)
 
-        if missing := tracker.try_get(ref.col_names[0]):
+        # Not a truthiness test: column 0 is a valid missing label
+        if (missing := tracker.try_get(ref.col_names[0])) is not None:
             self._report(
                 ref.df_name,
                 diagnostic.wrong_read(

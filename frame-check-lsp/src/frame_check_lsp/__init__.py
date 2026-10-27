@@ -4,6 +4,7 @@ import sys
 
 from frame_check_core import Checker
 from frame_check_core.diagnostic import Diagnostic
+from frame_check_core.labels import sorted_labels
 from lsprotocol import types
 from pygls.cli import start_server
 from pygls.lsp.server import LanguageServer
@@ -209,7 +210,7 @@ def hover(ls: LanguageServer, params: types.HoverParams) -> types.Hover | None:
     if not columns:
         hover_text = f"**DataFrame `{word}`**\n\nNo columns detected."
     else:
-        sorted_cols = sorted(columns)
+        sorted_cols = sorted_labels(columns)
         cols_formatted = ", ".join(f"`{c}`" for c in sorted_cols)
         hover_text = (
             f"**DataFrame `{word}`**\n\n**Columns ({len(columns)}):** {cols_formatted}"
