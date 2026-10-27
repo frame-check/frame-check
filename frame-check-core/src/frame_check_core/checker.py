@@ -29,6 +29,7 @@ Example:
 """
 
 import ast
+import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Self
@@ -458,6 +459,155 @@ def _narrows_columns(expr: ast.expr) -> bool:
                 expr = inner
             case _:
                 return False
+
+
+def _literal_strs(expr: ast.expr) -> list[str] | None:
+    """The strings of a literal string, or of a list/tuple/set of them."""
+    match expr:
+        case ast.Constant(value=str(value)):
+            return [value]
+        case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
+            values = [
+                e.value
+                for e in elts
+                if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            ]
+            if len(values) == len(elts):
+                return values
+    return None
+
+
+def _str_predicate(
+    method: str, args: list[ast.expr], keywords: list[ast.keyword]
+) -> Callable[[str], bool] | None:
+    """
+    The predicate of `.str.startswith/endswith/contains(...)` on labels.
+
+    Only literal arguments are understood; None for anything else.
+    """
+    options: dict[str, Any] = {}
+    for keyword in keywords:
+        if keyword.arg not in ("regex", "case") or not isinstance(
+            keyword.value, ast.Constant
+        ):
+            return None
+        options[keyword.arg] = keyword.value.value
+    # contains takes one pattern; startswith/endswith also take a tuple
+    if len(args) != 1 or not isinstance(
+        args[0], ast.Constant if method == "contains" else (ast.Constant, ast.Tuple)
+    ):
+        return None
+    patterns = _literal_strs(args[0])
+    if patterns is None:
+        return None
+    match method, patterns, options:
+        case "startswith", _, {}:
+            prefixes = tuple(patterns)
+            return lambda label: label.startswith(prefixes)
+        case "endswith", _, {}:
+            suffixes = tuple(patterns)
+            return lambda label: label.endswith(suffixes)
+        case "contains", [pattern], _:
+            regex, case = options.get("regex", True), options.get("case", True)
+            if regex not in (True, False) or case not in (True, False):
+                return None
+            if not regex:
+                pattern = re.escape(pattern)
+            try:
+                compiled = re.compile(pattern, 0 if case else re.IGNORECASE)
+            except re.error:
+                return None
+            return lambda label: compiled.search(label) is not None
+    return None
+
+
+def _selects_rows(key: ast.expr) -> bool:
+    """
+    Whether the row part of `df.loc[key, col]` certainly selects rows.
+
+    That is a slice, a list or a boolean mask (a comparison, `~`, `&`, `|`,
+    `^`). Any other key may be a scalar, and when the index is a MultiIndex,
+    pandas first tries `(key, col)` as a single row label: `col` may then be
+    a label of an index level rather than a column.
+    """
+    match key:
+        case ast.Slice() | ast.List() | ast.Compare() | ast.UnaryOp(op=ast.Invert()):
+            return True
+        case ast.BinOp(op=ast.BitAnd() | ast.BitOr() | ast.BitXor()):
+            return True
+    return False
+
+
+def _column_mask(mask: ast.expr, frame: str, columns: set[str]) -> set[str] | None:
+    """
+    The columns a boolean mask over `frame.columns` keeps.
+
+    Understands comparisons with a string (`df.columns != "A"`),
+    `df.columns.isin([...])`, `df.columns.str.startswith/endswith/contains`
+    with literal arguments, and `~`, `&`, `|`, `^` of those.
+
+    The mask is evaluated on the tracked columns, so if those are a
+    superset of the real ones (e.g. after an if/else), so is the result.
+
+    Returns:
+        The kept columns, or None if the mask isn't understood.
+    """
+
+    def is_columns(expr: ast.expr) -> bool:
+        match expr:
+            case ast.Attribute(value=ast.Name(id=name), attr="columns"):
+                return name == frame
+        return False
+
+    match mask:
+        case ast.UnaryOp(op=ast.Invert(), operand=operand):
+            kept = _column_mask(operand, frame, columns)
+            return None if kept is None else columns - kept
+        case ast.BinOp(
+            left=left, op=ast.BitAnd() | ast.BitOr() | ast.BitXor(), right=right
+        ):
+            lhs = _column_mask(left, frame, columns)
+            rhs = _column_mask(right, frame, columns)
+            if lhs is None or rhs is None:
+                return None
+            match mask.op:
+                case ast.BitAnd():
+                    return lhs & rhs
+                case ast.BitOr():
+                    return lhs | rhs
+            return lhs ^ rhs
+        case ast.Compare(
+            left=left, ops=[ast.Eq() | ast.NotEq() as op], comparators=[right]
+        ):
+            if is_columns(right):
+                left, right = right, left
+            if not is_columns(left) or not (
+                isinstance(right, ast.Constant) and isinstance(right.value, str)
+            ):
+                return None
+            label = right.value
+            if isinstance(op, ast.Eq):
+                return {c for c in columns if c == label}
+            return {c for c in columns if c != label}
+        case ast.Call(
+            func=ast.Attribute(value=values, attr="isin"), args=[arg], keywords=[]
+        ) if is_columns(values):
+            labels = _literal_strs(arg)
+            if labels is None or isinstance(arg, ast.Constant):
+                return None
+            return columns & set(labels)
+        case ast.Call(
+            func=ast.Attribute(
+                value=ast.Attribute(value=values, attr="str"), attr=method
+            ),
+            args=args,
+            keywords=keywords,
+        ) if is_columns(values):
+            predicate = _str_predicate(method, args, keywords)
+            if predicate is None:
+                return None
+            return {c for c in columns if predicate(c)}
+    return None
 
 
 def _references_name(node: ast.AST, name: str) -> bool:
@@ -1010,7 +1160,7 @@ class Checker(ast.NodeVisitor):
                 return self._select(frame, elts, expr, "[[...]]")
             case ast.Subscript(
                 value=ast.Attribute(value=inner, attr="loc"),
-                slice=ast.Tuple(elts=[_, col_selector]),
+                slice=ast.Tuple(elts=[row_selector, col_selector]),
             ):
                 # df.loc[rows, ["A", "B"]] / df.loc[rows, :]
                 frame = self._eval_frame(inner)
@@ -1021,6 +1171,19 @@ class Checker(ast.NodeVisitor):
                         return self._select(frame, elts, expr, ".loc[...]")
                     case ast.Slice(lower=None, upper=None, step=None):
                         return f"{frame[0]}.loc[...]", frame[1]
+                    case ast.Constant(value=str()):
+                        # df.loc[rows, "A"]: a Series, but "A" must exist.
+                        # Unless `rows` may be a scalar: with a MultiIndex,
+                        # df.loc["x", "A"] is the row ("x", "A")
+                        if _selects_rows(row_selector):
+                            self._select(frame, [col_selector], expr, ".loc[...]")
+                        return None
+                if isinstance(inner, ast.Name):
+                    # A boolean mask over the frame's own columns:
+                    # df.loc[:, ~df.columns.str.startswith("tmp")]
+                    kept = _column_mask(col_selector, inner.id, frame[1])
+                    if kept is not None:
+                        return f"{frame[0]}.loc[...]", kept
                 return None
             case _:
                 return None

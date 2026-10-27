@@ -176,3 +176,153 @@ def test_iloc_selection_into_new_name_is_not_tracked():
     fc = _check('out = df.iloc[:, [0]]\nout["B"]')
     assert "out" not in fc.dfs
     assert fc.diagnostics == []
+
+
+# --- CRM-10: boolean mask over df.columns ---
+
+MASK_CASES = [
+    "df.loc[:, ~df.columns.str.startswith('temp')]",
+    "df.loc[:, df.columns.str.startswith(('temp', 'A'))]",
+    "df.loc[:, df.columns.str.endswith('2')]",
+    "df.loc[:, df.columns.str.contains('^t.*1$')]",
+    "df.loc[:, df.columns.str.contains('.', regex=False)]",
+    "df.loc[:, df.columns.str.contains('b', case=False)]",
+    "df.loc[:, df.columns != 'A']",
+    "df.loc[:, df.columns == 'A']",
+    "df.loc[:, 'B' != df.columns]",
+    "df.loc[:, df.columns.isin(['A', 'Q'])]",
+    "df.loc[:, ~df.columns.isin(('A',))]",
+    "df.loc[:, (df.columns != 'A') & ~df.columns.str.endswith('2')]",
+    "df.loc[:, (df.columns == 'A') | df.columns.str.startswith('temp')]",
+    "df.loc[df['A'] > 0, df.columns != 'B']",
+]
+
+
+def _masked_frame() -> pd.DataFrame:
+    return pd.DataFrame({"A": [1], "B": [2], "temp1": [3], "temp2": [4], "x.y": [5]})
+
+
+@pytest.mark.support(code="#CRM-10")
+def test_crm_10_boolean_mask():
+    """df = df.loc[:, ~df.columns.str.startswith('temp')]"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({"A": [1], "B": [2], "temp1": [3], "temp2": [4]})
+df = df.loc[:, ~df.columns.str.startswith('temp')]
+df["A"]
+df["temp1"]
+"""
+    fc = Checker.check(code)
+    df = fc.dfs.get("df")
+    assert df is not None
+    assert set(df.columns) == {"A", "B"}
+    assert len(fc.diagnostics) == 1
+    assert "'temp1' does not exist" in fc.diagnostics[0].message
+
+
+@pytest.mark.parametrize("expr", MASK_CASES)
+def test_column_mask_matches_pandas(expr: str):
+    expected = set(eval(expr, {"df": _masked_frame()}).columns)
+    code = f"""
+import pandas as pd
+df = pd.DataFrame({{"A": [1], "B": [2], "temp1": [3], "temp2": [4], "x.y": [5]}})
+out = {expr}
+"""
+    fc = Checker.check(code)
+    assert fc.diagnostics == []
+    out = fc.dfs.get("out")
+    assert out is not None and set(out.columns) == expected
+
+
+def test_column_mask_after_if_keeps_possible_columns():
+    """Columns that may exist before the mask may still exist after it."""
+    code = """
+import pandas as pd
+df = pd.DataFrame({"A": [1], "temp1": [2]})
+if flag:
+    df["B"] = 1
+df = df.loc[:, ~df.columns.str.startswith("temp")]
+df["B"]
+df["temp1"]
+"""
+    fc = Checker.check(code)
+    assert len(fc.diagnostics) == 1
+    assert "'temp1' does not exist" in fc.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        "mask",
+        "df.columns.str.startswith(prefix)",
+        "df.columns.str.startswith(['temp'])",
+        "df.columns.str.contains('[')",
+        "df.columns.str.contains('temp', flags=2)",
+        "df.columns.str.match('temp')",
+        "other.columns != 'A'",
+        "df.columns.isin(names)",
+        "df.columns != 'A' if flag else df.columns == 'A'",
+        "[True, False, True]",
+        "lambda d: d.columns != 'A'",
+        "df.columns[:2]",
+        "'A':'B'",
+        "['A', 'Q'][0]",
+    ],
+)
+def test_unresolved_column_mask_stops_tracking(mask: str):
+    code = f"""
+import pandas as pd
+df = pd.DataFrame({{"A": [1], "B": [2], "temp1": [3]}})
+other = pd.DataFrame({{"A": [1]}})
+df = df.loc[:, {mask}]
+df["B"]
+df["Z"]
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert fc.diagnostics == []
+
+
+def test_loc_single_missing_column_is_reported():
+    with pytest.raises(KeyError):
+        pd.DataFrame({"A": [1]}).loc[:, "Z"]
+    fc = _check('s = df.loc[:, "Z"]\nt = df.loc[0, "A"]')
+    assert len(fc.diagnostics) == 1
+    assert "column 'Z' does not exist" in fc.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        ":",
+        "1:",
+        "[0]",
+        "df['A'] > 0",
+        "~(df['A'] > 0)",
+        "(df['A'] > 0) & (df['A'] < 5)",
+    ],
+)
+def test_loc_missing_column_with_row_selection_is_reported(rows: str):
+    # pandas raises KeyError: "Z" can only be a column here, even with a
+    # MultiIndex
+    frame = pd.DataFrame({"A": [1]})
+    with pytest.raises(KeyError):
+        frame.loc[frame["A"] > 0, "Z"]
+    fc = _check(f'df.loc[{rows}, "Z"]')
+    assert len(fc.diagnostics) == 1
+
+
+def test_loc_scalar_row_and_label_may_be_a_multiindex_row():
+    """With a MultiIndex, df.loc["x", "z"] is the row ("x", "z")."""
+    index = pd.MultiIndex.from_tuples([("x", "z")])
+    assert isinstance(pd.DataFrame({"A": [1]}, index=index).loc["x", "z"], pd.Series)
+    code = """
+import pandas as pd
+df = pd.DataFrame({"jim": [0, 1], "joe": ["x", "z"], "A": [1, 2]})
+df = df.set_index(["jim", "joe"])
+df.loc[(1, "z")]
+df.loc[1, "z"]
+df.loc[key, "z"]
+"""
+    fc = Checker.check(code)
+    assert fc.diagnostics == []
