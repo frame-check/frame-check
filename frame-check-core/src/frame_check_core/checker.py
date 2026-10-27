@@ -1660,6 +1660,18 @@ class Checker(ast.NodeVisitor):
         """`_index_may_be_named` for a pandas function call."""
         if name in _INDEX_RESTORING_READERS:
             return True
+        if name == "concat" and (
+            any(kw.arg in ("keys", "names") for kw in keywords)
+            or isinstance(
+                args[0]
+                if args
+                else next((kw.value for kw in keywords if kw.arg == "objs"), None),
+                ast.Dict,
+            )
+        ):
+            # The keys (a dict's keys) make an outer index level, and
+            # reset_index names its columns level_0, level_1 or `names`
+            return True
         if name == "read_json":
             # orient="table" restores the index with its names
             orient = next((kw.value for kw in keywords if kw.arg == "orient"), None)
