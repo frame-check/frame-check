@@ -439,3 +439,10 @@ code = """df.assign(B=1).assign(C=lambda x: x['B']*2)"""
 description = "Creates columns that depend on columns created earlier in the same chain."
 tested = true
 supported = true
+
+[edge_cases.ec_11]
+title = "Non-string column labels"
+code = """df = pd.DataFrame({0: [1], 1: [2]})"""
+description = "Integer labels from int keys, positional data or header=None; 0 != '0'."
+tested = true
+supported = true

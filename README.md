@@ -205,6 +205,7 @@ Each component should then have a README.md file with instructions on how to run
 | <a id="EC-8"></a>EC-8   | Stack/Unstack              | df = df.stack().unstack(level=0)                                                   | Converts between index levels and columns, potentially changing column names. | ✅          |
 | <a id="EC-9"></a>EC-9   | Transpose                  | df = df.T                                                                          | Swaps rows and columns, turning row indices into column names.                | ✅          |
 | <a id="EC-10"></a>EC-10 | Column Assignment In Chain | df.assign(B=1).assign(C=lambda x: x['B']*2)                                        | Creates columns that depend on columns created earlier in the same chain.     | ✅          |
+| <a id="EC-11"></a>EC-11 | Non-String Column Labels   | df = pd.DataFrame({0: [1], 1: [2]})                                                | Integer labels from int keys, positional data or header=None; 0 != '0'.       | ✅          |
 
 Note: the full list of supported features can be found [here](https://frame-check.github.io/frame-check/features/).
 
