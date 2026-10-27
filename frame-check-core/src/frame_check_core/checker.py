@@ -144,12 +144,20 @@ def _function_locals(
 
     Only statements can bind names in a function body (walrus targets
     aside), so walking statement blocks is enough and much cheaper than
-    visiting every expression node.
+    visiting every expression node. A walrus rebinding an enclosing frame
+    is then seen as a change to it, which stops tracking it afterwards.
     """
     local_names = _parameter_names(node.args)
     declared: set[str] = set()
     _collect_bound_names(node.body, local_names, declared)
     return local_names - declared
+
+
+def _walrus_targets(node: ast.AST) -> set[str]:
+    """The names bound by walrus operators (`(x := ...)`) inside `node`."""
+    return {
+        child.target.id for child in ast.walk(node) if isinstance(child, ast.NamedExpr)
+    }
 
 
 def _collect_bound_names(
@@ -230,7 +238,11 @@ def _root_name(expr: ast.expr) -> str | None:
     """Return the name a frame expression starts from (`df` in `df[...].a()`)."""
     while True:
         match expr:
-            case ast.Call(func=ast.Attribute(value=inner)) | ast.Subscript(value=inner):
+            case (
+                ast.Call(func=ast.Attribute(value=inner))
+                | ast.Subscript(value=inner)
+                | ast.NamedExpr(value=inner)
+            ):
                 expr = inner
             case ast.Call(func=ast.Name(id=name)):
                 # DataFrame(...) with a name imported from pandas
@@ -732,6 +744,8 @@ class Checker(ast.NodeVisitor):
         # they reached so far, which its handlers may start from (see
         # visit_Try)
         self._try_states: list[tuple[set[str], list[_State]]] = []
+        # Targets of the walrus operators visited so far, in order
+        self._walrus_bound: list[str] = []
 
     @classmethod
     def check(cls, code: str | Path | ast.Module) -> Self:
@@ -902,20 +916,43 @@ class Checker(ast.NodeVisitor):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        """Analyze a lambda with its parameters shadowing enclosing frames."""
-        self._visit_scope(node, _parameter_names(node.args), deferred=False)
+        """
+        Analyze a lambda with its parameters shadowing enclosing frames.
+
+        Walrus targets in a lambda are local to it, too.
+        """
+        local_names = _parameter_names(node.args) | _walrus_targets(node.body)
+        self._visit_scope(node, local_names, deferred=False)
 
     def _visit_comprehension(
         self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
     ) -> None:
-        """Analyze a comprehension with its targets shadowing enclosing frames."""
+        """
+        Analyze a comprehension with its targets shadowing enclosing frames.
+
+        A walrus inside it (`[y for x in xs if (y := f(x))]`) binds in the
+        enclosing scope, once per item (or never). Its targets are unknown
+        inside the comprehension until bound, and afterwards in the
+        enclosing scope.
+        """
         local_names = {
             child.id
             for generator in node.generators
             for child in ast.walk(generator.target)
             if isinstance(child, ast.Name)
         }
-        self._visit_scope(node, local_names, deferred=False)
+        walrus_names = _walrus_targets(node)
+        self._visit_scope(node, local_names | walrus_names, deferred=False)
+        for name in walrus_names:
+            self._forget(name)
+
+    def _forget(self, name: str) -> None:
+        """Make `name` hold an unknown value (no schema, no definition)."""
+        self.dfs.pop(name, None)
+        self.definitions.pop(name, None)
+        # Its index and columns axis may be named
+        self._named_index.add(name)
+        self._named_columns.add(name)
 
     visit_ListComp = _visit_comprehension
     visit_SetComp = _visit_comprehension
@@ -1247,6 +1284,9 @@ class Checker(ast.NodeVisitor):
                 if tracker is None:
                     return None
                 return name, set(tracker.columns)
+            case ast.NamedExpr(value=value):
+                # (df := pd.read_csv(...)).drop(...)
+                return self._eval_frame(value)
             case ast.Call(func=func) if (
                 pandas_function := self._pandas_function(func)
             ) is not None:
@@ -1891,9 +1931,17 @@ class Checker(ast.NodeVisitor):
     visit_AsyncFor = visit_For
 
     def visit_While(self, node: ast.While) -> None:
-        """Visit a while loop; see `_visit_loop_body`."""
+        """
+        Visit a while loop; see `_visit_loop_body`.
+
+        Walrus targets in the test (`while (chunk := read()) is not None`)
+        are rebound before every iteration and after the last one, from
+        states that aren't followed, so they are unknown after the body.
+        """
         self.visit(node.test)
         self._visit_loop_body(node.body)
+        for name in _walrus_targets(node.test):
+            self._forget(name)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -2204,6 +2252,22 @@ class Checker(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         """
+        Validate an assignment statement; see `_visit_assign`.
+
+        A walrus in the value that rebinds a target
+        (`df = (df := load()).assign(...)`) is visited after the target was
+        bound, overwriting it, so such a target becomes unknown.
+        """
+        mark = len(self._walrus_bound)
+        self._visit_assign(node)
+        if len(self._walrus_bound) > mark:
+            rebound = set(self._walrus_bound[mark:])
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in rebound:
+                    self._forget(target.id)
+
+    def _visit_assign(self, node: ast.Assign) -> None:
+        """
         Validate assignment statements.
 
         Handles three types of assignments:
@@ -2372,6 +2436,17 @@ class Checker(ast.NodeVisitor):
         self._skip_subscripts.update(id(r.node) for r in read_refs)
         self.generic_visit(node)
 
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        """
+        Handle `(name := value)` like the assignment `name = value`.
+
+        (In a comprehension, the target is then forgotten; see
+        `_visit_comprehension`.)
+        """
+        assign = ast.Assign(targets=[node.target], value=node.value)
+        self.visit_Assign(ast.copy_location(assign, node))
+        self._walrus_bound.append(node.target.id)
+
     def visit_Delete(self, node: ast.Delete) -> None:
         """
         Handle column removal via the `del` statement.
@@ -2468,8 +2543,8 @@ class Checker(ast.NodeVisitor):
             self._eval_frame(node)
             return self.generic_visit(node)
 
-        # Chained read: df.assign(A=1)["A"]
-        if isinstance(node.value, ast.Call):
+        # Chained read: df.assign(A=1)["A"], (df := load(...))["A"]
+        if isinstance(node.value, (ast.Call, ast.NamedExpr)):
             self._check_chained_read(node)
             return self.generic_visit(node)
 
