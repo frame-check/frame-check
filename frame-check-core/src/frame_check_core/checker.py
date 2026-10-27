@@ -365,8 +365,9 @@ def _indexer_target(target: ast.expr) -> bool:
 
 
 # Methods whose result has columns that can't be known statically, or that
-# replace the columns entirely (set_axis, known only when its labels resolve
-# and the chain it is called on can be evaluated)
+# replace the columns entirely (set_axis, add_prefix, add_suffix: known only
+# when their arguments resolve and the chain they are called on can be
+# evaluated)
 _UNKNOWN_COLUMNS_METHODS = frozenset(
     {
         "pivot",
@@ -376,6 +377,8 @@ _UNKNOWN_COLUMNS_METHODS = frozenset(
         "unstack",
         "transpose",
         "set_axis",
+        "add_prefix",
+        "add_suffix",
     }
 )
 

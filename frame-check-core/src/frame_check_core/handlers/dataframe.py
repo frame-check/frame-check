@@ -100,6 +100,37 @@ def df_rename(
     return columns, new_columns, None
 
 
+def _add_affix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result], key: str
+) -> DFFuncResult:
+    """Columns of add_prefix/add_suffix; pandas formats labels, so 0 -> "c0"."""
+    affix = idx_or_key(args, keywords, idx=0, key=key)
+    axis = args[1] if len(args) > 1 else keywords.get("axis")
+    if UNPACKED in keywords or not isinstance(affix, str):
+        return columns, None, None
+    if axis in (0, "index", "rows"):
+        return columns, columns, None
+    if axis not in (None, 1, "columns"):
+        return columns, None, None
+    if key == "prefix":
+        return columns, {f"{affix}{c}" for c in columns}, None
+    return columns, {f"{c}{affix}" for c in columns}, None
+
+
+@DF.register("add_prefix")
+def df_add_prefix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return _add_affix(columns, args, keywords, "prefix")
+
+
+@DF.register("add_suffix")
+def df_add_suffix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return _add_affix(columns, args, keywords, "suffix")
+
+
 @DF.register("drop")
 def df_drop(
     columns: set[Label], args: list[Result], keywords: dict[str, Result]

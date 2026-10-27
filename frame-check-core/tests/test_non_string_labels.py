@@ -141,6 +141,11 @@ def test_assign_lambda_reads_integer_columns():
         ("df.pop(0)", {1, "a"}),
         ("del df[0]", {1, "a"}),
         ("df.insert(0, 5, [1])", {0, 1, "a", 5}),
+        ("df = df.set_axis(['x', 3], axis=1)", {"x", 3}),
+        ("df = df.set_axis(['x'], axis=0)", {0, 1, "a"}),
+        ("df = df.add_prefix('c')", {"c0", "c1", "ca"}),
+        ("df = df.add_suffix('_s')", {"0_s", "1_s", "a_s"}),
+        ("df = df.add_prefix('c', axis=0)", {0, 1, "a"}),
         ("df = df.filter(like='1')", {1}),
         ("df = df.filter(regex='^0')", {0}),
         ("df = df.reindex(columns=[0, 'b'])", {0, "b"}),
@@ -160,6 +165,9 @@ def test_methods_with_integer_labels(stmt: str, expected: set[Label] | None):
     [
         # A label we can't resolve may add any column
         "df.insert(0, name, [1])",
+        "df = df.set_axis(names, axis=1)",
+        # The chain before add_prefix can't be evaluated
+        "df = df.foo().add_prefix('c')",
         "df = df.rename(columns={0: 1.5})",
         "df = df.rename(columns={0: name})",
     ],
