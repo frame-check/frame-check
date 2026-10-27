@@ -59,6 +59,20 @@ type _State = tuple[
 ]
 
 
+def _same_state(a: _State, b: _State) -> bool:
+    """Whether merging `b` into `a` can't change it (a cheap, partial check)."""
+    if a[2] != b[2] or a[3] != b[3]:
+        return False
+    for name, x in a[0].items():
+        y = b[0][name]
+        if x is None or y is None:
+            if x is not y:
+                return False
+        elif x.mode != y.mode or x.columns != y.columns:
+            return False
+    return all(value is b[1][name] for name, value in a[1].items())
+
+
 def _state_signature(state: _State) -> tuple[object, ...]:
     """
     A summary of `state` that changes whenever a merge widens it.
@@ -702,6 +716,10 @@ class Checker(ast.NodeVisitor):
         self._may_be_caught = 0
         # Depth of enclosing loops (see _visit_loop_body)
         self._loop_depth = 0
+        # For each enclosing try body: the names it mentions, and the states
+        # they reached so far, which its handlers may start from (see
+        # visit_Try)
+        self._try_states: list[tuple[set[str], list[_State]]] = []
 
     @classmethod
     def check(cls, code: str | Path | ast.Module) -> Self:
@@ -751,7 +769,45 @@ class Checker(ast.NodeVisitor):
                 type(self), "visit_" + cls.__name__, type(self).generic_visit
             )
             self._dispatch[cls] = visitor
-        visitor(self, node)
+        if self._try_states:
+            self._visit_in_try(visitor, node)
+        else:
+            visitor(self, node)
+
+    def _visit_in_try(
+        self, visitor: Callable[["Checker", ast.AST], None], node: ast.AST
+    ) -> None:
+        """
+        Visit `node` inside a try block, recording the state after statements.
+
+        An exception may interrupt the block after any statement, so a
+        handler may see the state at any of these points (see `visit_Try`).
+        A function body runs later, in its own scope, so its statements
+        aren't points of the block.
+        """
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            saved, self._try_states = self._try_states, []
+            try:
+                visitor(self, node)
+            finally:
+                self._try_states = saved
+        else:
+            visitor(self, node)
+        if isinstance(node, ast.stmt):
+            for names, states in self._try_states:
+                self._add_try_state(names, states)
+
+    def _add_try_state(self, names: set[str], states: list[_State]) -> None:
+        """Append a copy of the current state of `names`, unless unchanged."""
+        trackers, values, named, named_columns = self._save_state(names)
+        state: _State = (
+            {n: t.copy() if t is not None else None for n, t in trackers.items()},
+            values,
+            named,
+            named_columns,
+        )
+        if not states or not _same_state(states[-1], state):
+            states.append(state)
 
     def generic_visit(self, node: ast.AST) -> None:
         """
@@ -1910,16 +1966,114 @@ class Checker(ast.NodeVisitor):
         return False
 
     def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
-        """Visit a try statement, where a `raise` may be caught."""
+        """
+        Visit a try statement, merging the states it may end in.
+
+        The body may be interrupted after any statement, so each handler
+        starts from the merge of the states at every point of the body
+        (before it, and after each statement, nested ones included). The
+        `else` block continues from the end of the body. After the
+        statement, the state is the merge of the body-and-else outcome and
+        each handler's, leaving out those that certainly don't fall through
+        (see `_branch_exits`; a `raise` in a handler or `else` isn't caught
+        by the same try).
+
+        `finally` may run from any state reached in the statement, so it's
+        checked from the merge of all of them. The state after it is that of
+        a quiet visit of `finally` from the outcomes that fall through.
+
+        Args:
+            node: The try statement AST node.
+        """
+        names = {child.id for child in ast.walk(node) if type(child) is ast.Name}
+        names.update(h.name for h in node.handlers if h.name is not None)
+        before = self._save_state(names)
+        self._load_state(names, before)
+        reached: list[_State] = []
+        self._add_try_state(names, reached)
+        self._try_states.append((names, reached))
+        try:
+            self._may_be_caught += 1
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+            finally:
+                self._may_be_caught -= 1
+            in_body = list(reached)
+
+            for stmt in node.orelse:
+                self.visit(stmt)
+            exits = self._branch_exits(node.body) or self._branch_exits(node.orelse)
+            outcomes = [(exits, self._save_state(names))]
+
+            if node.handlers:
+                self._merge_states(names, before, in_body)
+                caught = self._save_state(names)
+            for handler in node.handlers:
+                self._load_state(names, caught)
+                if handler.name is not None:
+                    # `except E as e` rebinds e
+                    self.dfs.pop(handler.name, None)
+                    self.definitions.pop(handler.name, None)
+                self.visit(handler)
+                outcomes.append(
+                    (self._branch_exits(handler.body), self._save_state(names))
+                )
+        finally:
+            self._try_states.pop()
+
+        live = [state for exits, state in outcomes if not exits] or [
+            state for _, state in outcomes
+        ]
+        self._merge_states(names, before, live)
+        if node.finalbody:
+            self._visit_finally(node.finalbody, names, before, reached)
+
+    visit_TryStar = visit_Try
+
+    def _visit_finally(
+        self,
+        finalbody: list[ast.stmt],
+        names: set[str],
+        before: _State,
+        reached: list[_State],
+    ) -> None:
+        """
+        Visit a `finally` block; see `visit_Try`.
+
+        The current state is that after the rest of the try statement. The
+        block is first visited quietly from it to find the state afterwards,
+        then for real from the merge of every state in `reached`.
+        """
+        mark = len(self.diagnostics)
+        for stmt in finalbody:
+            self.visit(stmt)
+        after: list[_State] = []
+        self._add_try_state(names, after)
+
+        # Forget the quiet pass, as in _widen_for_loop
+        del self.diagnostics[mark:]
+        for stmt in finalbody:
+            for child in ast.walk(stmt):
+                key = id(child)
+                self._frames.pop(key, None)
+                self._evaluated_calls.discard(key)
+                self._skip_subscripts.discard(key)
+
+        self._merge_states(names, before, reached)
+        for stmt in finalbody:
+            self.visit(stmt)
+        self._merge_states(names, before, after)
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        """Visit a with statement, where a `raise` may be caught."""
         self._may_be_caught += 1
         try:
             self.generic_visit(node)
         finally:
             self._may_be_caught -= 1
 
-    visit_TryStar = visit_Try
-    visit_With = visit_Try  # type: ignore[assignment]
-    visit_AsyncWith = visit_Try  # type: ignore[assignment]
+    visit_AsyncWith = visit_With
 
     def _merge_trackers(
         self,
