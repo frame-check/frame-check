@@ -326,3 +326,43 @@ df.loc[key, "z"]
 """
     fc = Checker.check(code)
     assert fc.diagnostics == []
+
+
+# --- CRM-12: drop_duplicates on the transposed frame ---
+
+
+@pytest.mark.support(code="#CRM-12")
+def test_crm_12_transposed_drop_duplicates_stops_tracking():
+    """df = df.T.drop_duplicates().T: which columns survive depends on the data."""
+    code = """
+import pandas as pd
+df = pd.DataFrame({"A": [1], "B": [1], "C": [2]})
+df = df.T.drop_duplicates().T
+df["B"]
+df["Z"]
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert fc.diagnostics == []
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "df.T.drop_duplicates().T",
+        "df.transpose().drop_duplicates().transpose()",
+        "df.T.drop_duplicates(keep='last').T.copy()",
+    ],
+)
+def test_transposed_drop_duplicates_is_not_tracked(expr: str):
+    fc = _check(f'out = {expr}\nout["Z"]\ndf = {expr}\ndf["Z"]')
+    assert "out" not in fc.dfs and "df" not in fc.dfs
+    assert fc.diagnostics == []
+
+
+def test_row_drop_duplicates_keeps_columns():
+    fc = _check('df = df.drop_duplicates(subset=["A"])\ndf["B"]\ndf["Z"]')
+    df = fc.dfs.get("df")
+    assert df is not None and set(df.columns) == {"A", "B", "C"}
+    assert len(fc.diagnostics) == 1
+    assert "'Z' does not exist" in fc.diagnostics[0].message
