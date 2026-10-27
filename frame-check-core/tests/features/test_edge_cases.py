@@ -331,7 +331,7 @@ same['a']
     [
         "df = df.set_axis(names, axis=1)",
         "df = df.set_axis(load(), axis=1)",
-        "df = df[df['a'] > 0].set_axis(['A', 'B'], axis=1)",
+        "df = df[pick(df)].set_axis(['A', 'B'], axis=1)",
         "df.set_axis(['A', 'B'], axis=1, inplace=True)",
     ],
 )

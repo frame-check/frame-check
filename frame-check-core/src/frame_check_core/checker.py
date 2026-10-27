@@ -410,48 +410,6 @@ def _indexer_target(target: ast.expr) -> bool:
     return False
 
 
-# Methods whose result has columns that can't be known statically, or that
-# replace the columns entirely (set_axis, add_prefix, add_suffix: known only
-# when their arguments resolve and the chain they are called on can be
-# evaluated)
-_UNKNOWN_COLUMNS_METHODS = frozenset(
-    {
-        "pivot",
-        "pivot_table",
-        "get_dummies",
-        "stack",
-        "unstack",
-        "transpose",
-        "set_axis",
-        "add_prefix",
-        "add_suffix",
-    }
-)
-
-
-def _reshapes(expr: ast.expr) -> bool:
-    """
-    Whether the spine of `expr` goes through a reshaping with unknown columns.
-
-    That is the `.T` attribute or a call like `unstack()`, as in
-    `df.T.copy()` or `df.pivot_table(...).reset_index()`.
-    """
-    while True:
-        match expr:
-            case ast.Attribute(attr="T"):
-                return True
-            case ast.Call(func=ast.Attribute(attr=method)) if (
-                method in _UNKNOWN_COLUMNS_METHODS
-            ):
-                return True
-            case ast.Call(func=inner) | ast.Attribute(value=inner):
-                expr = inner
-            case ast.Subscript(value=inner):
-                expr = inner
-            case _:
-                return False
-
-
 def _keyword(call: ast.Call, name: str) -> ast.expr | None:
     """The value of keyword argument `name` of `call`, if passed."""
     return next((kw.value for kw in call.keywords if kw.arg == name), None)
@@ -519,6 +477,229 @@ def _narrows_columns(expr: ast.expr) -> bool:
                 expr = inner
             case _:
                 return False
+
+
+# Methods whose result has a subset of the receiver's columns (rows are
+# filtered, sorted or reordered, values changed, columns dropped), or is a
+# Series indexed by them (reductions along the rows). A frame rebound to
+# such a call whose result can't be computed keeps its tracked columns:
+# they are a superset of the real ones. Any other method may add or rename
+# columns, so the result is unknown.
+_COLUMN_SUBSET_METHODS = frozenset(
+    {
+        # Rows
+        "copy",
+        "head",
+        "tail",
+        "sample",
+        "sort_values",
+        "sort_index",
+        "drop_duplicates",
+        "dropna",
+        "query",
+        "nlargest",
+        "nsmallest",
+        "truncate",
+        "between_time",
+        "at_time",
+        "first",
+        "last",
+        "asfreq",
+        "explode",
+        "set_index",
+        "tz_convert",
+        "tz_localize",
+        # Values
+        "fillna",
+        "ffill",
+        "bfill",
+        "pad",
+        "backfill",
+        "interpolate",
+        "replace",
+        "where",
+        "mask",
+        "round",
+        "abs",
+        "clip",
+        "astype",
+        "convert_dtypes",
+        "infer_objects",
+        "isna",
+        "isnull",
+        "notna",
+        "notnull",
+        "shift",
+        "diff",
+        "pct_change",
+        "cumsum",
+        "cumprod",
+        "cummax",
+        "cummin",
+        "rank",
+        "map",
+        "applymap",
+        # Columns
+        "drop",
+        "filter",
+        "select_dtypes",
+    }
+)
+
+# Reductions: a Series indexed by the columns, unless along `axis=1`
+_REDUCTIONS = frozenset(
+    {
+        "sum",
+        "mean",
+        "median",
+        "min",
+        "max",
+        "std",
+        "var",
+        "count",
+        "nunique",
+        "prod",
+        "any",
+        "all",
+    }
+)
+
+
+def _keeps_column_subset(call: ast.Call, method: str) -> bool:
+    """Whether `<frame>.method(...)` has a subset of the frame's columns."""
+    if any(kw.arg is None for kw in call.keywords):
+        # **kwargs may hold anything
+        return False
+    match method:
+        case "reset_index":
+            # Unless dropped, the index levels become columns
+            drop = _keyword(call, "drop")
+            return isinstance(drop, ast.Constant) and drop.value is True
+        case "rename":
+            # Only the index is renamed: df.rename(index={...})
+            return not call.args and all(
+                kw.arg not in ("mapper", "columns", "axis") for kw in call.keywords
+            )
+        case _ if method in _REDUCTIONS:
+            axis = _keyword(call, "axis")
+            return not call.args and (
+                axis is None
+                or (isinstance(axis, ast.Constant) and axis.value in (0, "index"))
+            )
+    return method in _COLUMN_SUBSET_METHODS
+
+
+def _derived_subset(expr: ast.expr, name: str) -> bool:
+    """
+    Whether `expr` is the frame `name` through steps keeping a subset of
+    its columns: row selections and `_COLUMN_SUBSET_METHODS` calls
+    (`df[mask].dropna().head()`).
+
+    Anything else on the spine (an unknown or column-changing method like
+    `rename(columns=str.upper)` or `pipe(f)`, an attribute like `df.T` or a
+    column `df.a`, a selection narrowing the columns) may give columns that
+    aren't tracked.
+    """
+    if _narrows_columns(expr):
+        return False
+    while True:
+        match expr:
+            case ast.Name(id=root):
+                return root == name
+            case ast.Call(func=ast.Attribute(value=inner, attr=method)):
+                if not _keeps_column_subset(expr, method):
+                    return False
+                expr = inner
+            case ast.Subscript(value=ast.Attribute(value=inner, attr="loc" | "iloc")):
+                expr = inner
+            case ast.Subscript(value=inner):
+                expr = inner
+            case _:
+                return False
+
+
+def _keeps_columns(expr: ast.expr, name: str) -> bool:
+    """
+    Whether `df = expr` (with `name` being `df`) leaves `df` with a subset
+    of its tracked columns, so they can be kept when `expr` can't be
+    evaluated.
+
+    Besides `_derived_subset` chains, that is arithmetic and comparisons of
+    such frames with each other or with constants (`(df - df.mean()) /
+    df.std()`), and conditional expressions of them.
+    """
+    match expr:
+        case ast.IfExp(body=body, orelse=orelse):
+            return _keeps_columns(body, name) and _keeps_columns(orelse, name)
+        case ast.UnaryOp(operand=operand):
+            return _keeps_columns(operand, name)
+        case ast.BinOp(left=left, right=right):
+            operands = [left, right]
+        case ast.Compare(left=left, comparators=comparators):
+            operands = [left, *comparators]
+        case _:
+            return _derived_subset(expr, name)
+    frames = [op for op in operands if not isinstance(op, ast.Constant)]
+    return bool(frames) and all(_keeps_columns(op, name) for op in frames)
+
+
+def _may_be_itself(expr: ast.expr, name: str) -> bool:
+    """Whether `expr` may evaluate to the object `name` holds (`df if c else x`)."""
+    match expr:
+        case ast.Name(id=other):
+            return other == name
+        case ast.IfExp(body=body, orelse=orelse):
+            return _may_be_itself(body, name) or _may_be_itself(orelse, name)
+    return False
+
+
+def _row_mask(key: ast.expr) -> bool:
+    """
+    Whether `df[key]` / `df.loc[key]` certainly selects rows, keeping every
+    column: a slice or a boolean mask (a comparison, `~`, `&`, `|`, `^`, or
+    a predicate like `df["a"].isin([...])` or `.str.contains(...)`).
+
+    Keys computed from the frame's columns (`df[df.columns != "a"]`) aren't
+    row masks.
+    """
+    if any(
+        isinstance(child, ast.Attribute) and child.attr == "columns"
+        for child in ast.walk(key)
+    ):
+        return False
+    match key:
+        case ast.Slice() | ast.Compare() | ast.UnaryOp(op=ast.Invert()):
+            return True
+        case ast.BinOp(op=ast.BitAnd() | ast.BitOr() | ast.BitXor()):
+            return True
+        case ast.Call(func=ast.Attribute(attr=method)):
+            return method in _MASK_PREDICATES
+    return False
+
+
+# Methods giving a boolean mask, as in df[df["a"].isin([1, 2])]
+_MASK_PREDICATES = frozenset(
+    {
+        "isin",
+        "isna",
+        "isnull",
+        "notna",
+        "notnull",
+        "between",
+        "duplicated",
+        "contains",
+        "startswith",
+        "endswith",
+        "match",
+        "fullmatch",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+    }
+)
 
 
 def _literal_strs(expr: ast.expr) -> list[str] | None:
@@ -1089,40 +1270,28 @@ class Checker(ast.NodeVisitor):
                 self.pandas_names[local_name] = alias.name
         self.generic_visit(node)
 
-    def _try_create_dataframe(self, node: ast.Assign) -> bool:
+    def _try_create_dataframe(self, target: str, value: ast.expr) -> bool:
         """
-        Attempt to detect and register a DataFrame creation.
+        Attempt to detect and register a DataFrame creation, `target = value`.
 
         Handles patterns like:
         - `df = pd.read_csv("file.csv", usecols=["A", "B"])`
         - `df = pd.DataFrame({"col1": [1], "col2": [2]})`
 
-        Args:
-            node: The assignment AST node to analyze.
-
         Returns:
             True if a DataFrame was created and registered, False otherwise.
         """
-        if len(node.targets) != 1:
+        if not self._is_pandas_call(value):
             return False
 
-        target = node.targets[0]
-        if not isinstance(target, ast.Name):
-            return False
-
-        if not self._is_pandas_call(node.value):
-            return False
-
-        frame = self._eval_frame(node.value)
+        frame = self._eval_frame(value)
         if frame is None:
             return False
 
         # Register the new DataFrame
-        self.dfs[target.id] = Tracker.new_with_columns(
-            target.id, columns=list(frame[1])
-        )
-        self._update_named_index(target.id, node.value)
-        self._update_named_columns(target.id, node.value)
+        self.dfs[target] = Tracker.new_with_columns(target, columns=list(frame[1]))
+        self._update_named_index(target, value)
+        self._update_named_columns(target, value)
         return True
 
     def _is_pandas_call(self, expr: ast.expr) -> bool:
@@ -1176,6 +1345,8 @@ class Checker(ast.NodeVisitor):
         function = PD.get_method(function_name)
         if function is None:
             return None
+        # Errors are reported once, however many times the call is run
+        report = id(call) not in self._evaluated_calls
         self._evaluated_calls.add(id(call))
         created_df, error = function(
             call.args, call.keywords, self.definitions, self._frame_arg
@@ -1191,7 +1362,7 @@ class Checker(ast.NodeVisitor):
             frame = call.args[0] if call.args else _keyword(call, "frame")
             if frame is None or self._columns_may_be_named(frame):
                 created_df = None
-        if error is not None and error.frame is not None:
+        if report and error is not None and error.frame is not None:
             self._report(
                 error.frame,
                 diagnostic.missing_columns(
@@ -1225,6 +1396,9 @@ class Checker(ast.NodeVisitor):
         method = DF(columns).get_method(method_name)
         if method is None:
             return None
+        # Errors are reported once, however many times the call is run (by
+        # visit_Call, then when its result is bound)
+        report = id(call) not in self._evaluated_calls
         self._evaluated_calls.add(id(call))
 
         updated_df, returned_df, error = method(
@@ -1248,7 +1422,7 @@ class Checker(ast.NodeVisitor):
                 returned_df = None
             if updated_df is not None and updated_df.columns != method.df.columns:
                 updated_df = None
-        if error is not None:
+        if report and error is not None:
             self._report(
                 _root_name(call),
                 diagnostic.missing_columns(
@@ -1334,6 +1508,16 @@ class Checker(ast.NodeVisitor):
                 if frame is None:
                     return None
                 return f"{frame[0]}.iloc[...]", frame[1]
+            case ast.Subscript(
+                value=ast.Attribute(value=inner, attr="loc") | inner, slice=key
+            ) if _row_mask(key) and not (
+                isinstance(inner, ast.Attribute) and inner.attr in ("at", "iat")
+            ):
+                # Row selections: df[df["a"] > 0], df.loc[mask], df[:5]
+                frame = self._eval_frame(inner)
+                if frame is None:
+                    return None
+                return f"{frame[0]}[...]", frame[1]
             case ast.Subscript(value=inner, slice=ast.List(elts=elts)):
                 # df[["A", "B"]]
                 frame = self._eval_frame(inner)
@@ -2425,13 +2609,17 @@ class Checker(ast.NodeVisitor):
         """
         Validate an assignment statement; see `_visit_assign`.
 
-        A walrus in the value that rebinds a target
-        (`df = (df := load()).assign(...)`) is visited after the target was
-        bound, overwriting it, so such a target becomes unknown.
+        Name targets (`df = (df := load()).assign(...)`, `a = b = value`)
+        are bound after the value is visited (see `_assign_name`). Other
+        targets (`x, df = (df := load()), 1`) may be visited first, so a
+        walrus in the value rebinding them would overwrite them: such names
+        become unknown.
         """
         mark = len(self._walrus_bound)
         self._visit_assign(node)
-        if len(self._walrus_bound) > mark:
+        if len(self._walrus_bound) > mark and not all(
+            isinstance(target, ast.Name) for target in node.targets
+        ):
             rebound = set(self._walrus_bound[mark:])
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id in rebound:
@@ -2492,68 +2680,9 @@ class Checker(ast.NodeVisitor):
                 self._bind_alias(target.id, first.id)
             return
 
-        # An alias: df2 = df is the same object as df
-        if (
-            len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in self.dfs
-        ):
-            self._bind_alias(node.targets[0].id, node.value.id)
-            self.generic_visit(node)
-            return
-
-        # Try DataFrame creation first
-        if self._try_create_dataframe(node):
-            self.generic_visit(node)
-            return
-
-        # Try DataFrame method calls
-        if (
-            len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and self._try_dataframe_method(node.value, target=node.targets[0].id)
-        ):
-            self.generic_visit(node)
-            return
-
-        # Column subsets: df2 = df[["A", "B"]]
-        if (
-            len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.Subscript)
-            and (frame := self._eval_frame(node.value)) is not None
-        ):
-            self._bind_frame(node.targets[0].id, node.value, frame[1])
-            self.generic_visit(node)
-            return
-
-        # Track simple variable assignments for definition resolution
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            var_name = node.targets[0].id
-            self.definitions[var_name] = get_result(node.value, self.definitions)
-            # Rebinding a tracked frame to an unrelated value (df = load())
-            # makes its schema stale. Values derived from the frame itself
-            # (df = df[mask], df = df.sort_values(...)) keep being tracked.
-            if var_name in self.dfs and (
-                not _references_name(node.value, var_name)
-                # df = pd.get_dummies(df): a pandas call with an unknown result
-                or self._is_pandas_call(node.value)
-                # df = df.T, df = df.stack().unstack(): unknown columns
-                or _reshapes(node.value)
-                # df = df.iloc[:, [0, 1]], df = df.loc[:, mask]: an unknown
-                # subset of the columns (or a Series)
-                or _narrows_columns(node.value)
-            ):
-                del self.dfs[var_name]
-            elif var_name in self.dfs:
-                # A new object (df = df[mask]): its aliases keep the old one
-                self._unshare(var_name)
-                # e.g. df = df.set_index("a"): still tracked, index now named
-                if self._index_may_be_named(node.value):
-                    self._named_index.add(var_name)
-                if self._columns_may_be_named(node.value):
-                    self._named_columns.add(var_name)
+            self._assign_name(node.targets[0], node.value)
+            return
 
         # Unpacking into columns: df["a"], df["b"] = ...
         if len(node.targets) == 1 and isinstance(
@@ -2645,6 +2774,64 @@ class Checker(ast.NodeVisitor):
         assign = ast.Assign(targets=[node.target], value=node.value)
         self.visit_Assign(ast.copy_location(assign, node))
         self._walrus_bound.append(node.target.id)
+
+    def _assign_name(self, target: ast.Name, value: ast.expr) -> None:
+        """
+        Handle `name = value`.
+
+        The value is visited first, so reads in it are checked against the
+        frames as they were before the assignment: in `df =
+        df.drop(columns="a").fillna(df["a"].mean())`, `df["a"]` exists.
+        """
+        var_name = target.id
+        definition = get_result(value, self.definitions)
+        self.visit(value)
+        self.visit(target)
+
+        # An alias: df2 = df is the same object as df
+        if isinstance(value, ast.Name) and value.id in self.dfs:
+            self._bind_alias(var_name, value.id)
+            return
+
+        # DataFrame creation: df = pd.read_csv(...)
+        if self._try_create_dataframe(var_name, value):
+            return
+
+        # DataFrame method calls: df = df.assign(...)
+        if self._try_dataframe_method(value, target=var_name):
+            return
+
+        # Column subsets: df2 = df[["A", "B"]], row selections: df[mask]
+        if (
+            isinstance(value, ast.Subscript)
+            and (frame := self._eval_frame(value)) is not None
+        ):
+            self._bind_frame(var_name, value, frame[1])
+            return
+
+        # Track simple variable assignments for definition resolution
+        self.definitions[var_name] = definition
+        # The value couldn't be evaluated. Rebinding a tracked frame to an
+        # unrelated value (df = load(), df = pd.get_dummies(df), df =
+        # clean(df)) or through a step that may change the columns (df =
+        # df.T, df = df[mask].rename(columns=str.upper), df = df.pipe(f))
+        # makes its schema stale. Values keeping a subset of the columns
+        # (df = df[mask].dropna(), df = df.fillna(0) * 2) keep being
+        # tracked; see _keeps_columns.
+        if var_name in self.dfs and not _keeps_columns(value, var_name):
+            del self.dfs[var_name]
+        elif var_name in self.dfs:
+            # A new object (df = df[mask]): its aliases keep the old one.
+            # Unless it may be the same object (df = df if c else
+            # df.dropna()): sharing changes keeps every name's columns a
+            # superset of the real ones
+            if not _may_be_itself(value, var_name):
+                self._unshare(var_name)
+            # e.g. df = df.set_index("a"): still tracked, index now named
+            if self._index_may_be_named(value):
+                self._named_index.add(var_name)
+            if self._columns_may_be_named(value):
+                self._named_columns.add(var_name)
 
     def visit_Delete(self, node: ast.Delete) -> None:
         """
@@ -2742,8 +2929,14 @@ class Checker(ast.NodeVisitor):
             self._eval_frame(node)
             return self.generic_visit(node)
 
-        # Chained read: df.assign(A=1)["A"], (df := load(...))["A"]
-        if isinstance(node.value, (ast.Call, ast.NamedExpr)):
+        # Chained read: df.assign(A=1)["A"], (df := load(...))["A"],
+        # df[df["A"] > 0]["B"] (not df[mask]["B"] = 1, which sets a column on
+        # a copy)
+        if isinstance(node.value, (ast.Call, ast.NamedExpr)) or (
+            isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Subscript)
+            and _row_mask(node.value.slice)
+        ):
             self._check_chained_read(node)
             return self.generic_visit(node)
 

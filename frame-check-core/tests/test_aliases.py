@@ -70,6 +70,17 @@ def messages(body: str) -> list[str]:
         'df2 = df\ndf = df.drop(columns="a")\nprint(df2["a"])\n',
         'df2 = df\ndf = df[df["a"] > 0]\ndel df["a"]\nprint(df2["a"])\n',
         'df2 = df\ndf = df.assign(b=1)\nprint(df["b"])\n',
+        (
+            'df2 = df\ndf = df[df["a"] > 0].rename(columns={"a": "b"})\n'
+            'print(df2["a"], df["b"])\n'
+        ),
+        'df2 = df\ndf = df[mask(df)].dropna()\ndel df["a"]\nprint(df2["a"])\n',
+        # ... unless it may be the same object
+        'df2 = df\ndf = df if c else df.dropna()\ndf["x"] = 1\nprint(df2["x"])\n',
+        (
+            'df2 = df\ndf = df[df["a"] > 0].rename(columns=str.upper)\n'
+            'print(df["A"], df2["a"])\n'
+        ),
         # Rebinding through unpacking
         'df2 = pd.DataFrame({"b": [1]})\ndf, df2 = df2, df\nprint(df["b"], df2["a"])\n',
         "df, y = load()\nprint(df['b'])\n",

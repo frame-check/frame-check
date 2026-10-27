@@ -57,6 +57,14 @@ def test_no_false_positive(body: str):
             "b",
         ),
         ('if (df2 := df.drop(columns="q")) is not None:\n    pass\n', "q"),
+        # The value, walrus included, is visited before the target is bound
+        (
+            (
+                'df = (df := pd.DataFrame({"z": [1]})).assign(b=1)\n'
+                'print(df["b"], df["z"], df["q"])\n'
+            ),
+            "q",
+        ),
         (
             (
                 'def f():\n    if (local := pd.DataFrame({"z": [1]})) is not None:\n'
