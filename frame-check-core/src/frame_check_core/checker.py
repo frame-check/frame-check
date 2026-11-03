@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from frame_check_core import diagnostic
+from frame_check_core.attributes import may_be_column
 from frame_check_core.diagnostic.region import CodeRegion
 from frame_check_core.extractors import extract, extract_single_column_ref
 
@@ -1007,6 +1008,95 @@ def _references_name(node: ast.AST, name: str) -> bool:
     )
 
 
+# Exceptions whose handlers catch an AttributeError
+_ATTRIBUTE_ERROR_CATCHERS = frozenset({"AttributeError", "Exception", "BaseException"})
+
+
+def _catches_attribute_error(expr: ast.expr | None) -> bool:
+    """
+    Whether a handler type or context manager may catch an AttributeError:
+    `except (AttributeError, KeyError)`, bare `except:`,
+    `pytest.raises(AttributeError)`, `suppress(Exception)`.
+    """
+    if expr is None:
+        return True
+    return any(
+        (isinstance(child, ast.Name) and child.id in _ATTRIBUTE_ERROR_CATCHERS)
+        or (
+            isinstance(child, ast.Attribute) and child.attr in _ATTRIBUTE_ERROR_CATCHERS
+        )
+        for child in ast.walk(expr)
+    )
+
+
+def _registers_extension(expr: ast.expr) -> bool:
+    """
+    Whether `expr` is (a call of) an extension registration function, e.g.
+    `pd.api.extensions.register_dataframe_accessor` or pandas_flavor's
+    `register_dataframe_method`.
+    """
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    match expr:
+        case ast.Name(id=name) | ast.Attribute(attr=name):
+            return name.startswith("register_")
+    return False
+
+
+def _dynamic_attributes(tree: ast.AST) -> set[str]:
+    """
+    Names that may be attributes of a frame without being columns or pandas
+    attributes, so `df.<name>` mustn't be reported as a missing column.
+
+    That is attributes the code sets (`df.meta = ...`, `setattr(df, "meta",
+    ...)`), tests for (`hasattr(df, "meta")`, `getattr(df, "meta", None)`),
+    registers as extensions (`@register_dataframe_accessor("geo")`), or reads
+    where an AttributeError may be caught (`try: df.meta` / `except
+    AttributeError`, `with pytest.raises(AttributeError): df.meta`).
+    """
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Attribute(attr=attr, ctx=ast.Store() | ast.Del()):
+                names.add(attr)
+            case ast.Call(
+                func=ast.Name(id="setattr" | "getattr" | "hasattr" | "delattr")
+                | ast.Attribute(attr="__setattr__" | "__getattribute__"),
+                args=[_, ast.Constant(value=str(attr)), *_],
+            ):
+                names.add(attr)
+            case ast.Call(args=args) if _registers_extension(node):
+                names.update(
+                    arg.value
+                    for arg in args
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                )
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef() if any(
+                _registers_extension(d) for d in node.decorator_list
+            ):
+                # pandas_flavor: @register_dataframe_method def method(df): ...
+                names.add(node.name)
+            case ast.Try() | ast.TryStar() if any(
+                _catches_attribute_error(h.type) for h in node.handlers
+            ):
+                names.update(_attribute_names(node.body))
+            case ast.With() | ast.AsyncWith() if any(
+                _catches_attribute_error(item.context_expr) for item in node.items
+            ):
+                names.update(_attribute_names(node.body))
+    return names
+
+
+def _attribute_names(body: list[ast.stmt]) -> set[str]:
+    """The attribute names read anywhere in `body`."""
+    return {
+        child.attr
+        for stmt in body
+        for child in ast.walk(stmt)
+        if isinstance(child, ast.Attribute)
+    }
+
+
 class Checker(ast.NodeVisitor):
     """
     AST visitor that validates DataFrame column operations.
@@ -1038,7 +1128,12 @@ class Checker(ast.NodeVisitor):
         pandas function calls like `pd.read_csv()` or `pd.DataFrame()`.
         """
         self._dispatch: dict[type[ast.AST], Callable[[Checker, ast.AST], None]] = {}
+        # Subscript and attribute nodes not to check as column reads (already
+        # checked in an assignment, deleted columns, called methods)
         self._skip_subscripts: set[int] = set()
+        # Names `df.<name>` may read without being a column (see
+        # _dynamic_attributes), set when visiting a module
+        self._dynamic_attributes: set[str] = set()
         # _eval_frame results by node id, so each expression's diagnostics
         # are reported once however many code paths evaluate it
         self._frames: dict[int, tuple[str, set[Label]] | None] = {}
@@ -1212,10 +1307,62 @@ class Checker(ast.NodeVisitor):
         ):
             del self.definitions[expr.id]
 
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        """A method or attribute of a list or dict (`rows.append`) may change it."""
-        self._forget_mutated(node.value)
+    def visit_Module(self, node: ast.Module) -> None:
+        """Find the attributes the code may give frames, then visit the module."""
+        self._dynamic_attributes = _dynamic_attributes(node)
         self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        """
+        Validate attribute-style column reads (`df.price`).
+
+        Also, a method or attribute of a list or dict (`rows.append`) may
+        change it.
+        """
+        self._forget_mutated(node.value)
+        if type(node.ctx) is ast.Load and id(node) not in self._skip_subscripts:
+            self._check_attribute_read(node)
+        self.generic_visit(node)
+
+    def _may_read_column(self, node: ast.Attribute) -> bool:
+        """Whether `<frame>.<name>` may only be the column `name`."""
+        return may_be_column(node.attr) and node.attr not in self._dynamic_attributes
+
+    def _check_attribute_read(self, node: ast.Attribute) -> None:
+        """
+        Report `df.X` when `X` is neither a column nor a DataFrame attribute.
+
+        `DataFrame.__getattr__` returns the column `X`, if any, and raises
+        AttributeError otherwise. Called methods (`df.X()`) aren't checked:
+        libraries may add methods to DataFrames.
+        """
+        if not self._may_read_column(node):
+            return
+        value = node.value
+        if isinstance(value, ast.Name):
+            tracker = self.dfs.get(value.id)
+            if tracker is None or tracker.try_get(node.attr) is None:
+                return
+            label, columns = value.id, list(tracker.columns)
+        else:
+            # Chains: df.assign(A=1).A, df[mask].A
+            if not isinstance(
+                value, (ast.Call, ast.Subscript, ast.NamedExpr)
+            ) or not self._is_frame_root(_root_name(value)):
+                return
+            frame = self._eval_frame(value)
+            if frame is None or node.attr in frame[1]:
+                return
+            label, columns = frame[0], list(frame[1])
+        self._report(
+            _root_name(value),
+            diagnostic.wrong_read(
+                col_name=node.attr,
+                node=node,
+                df_name=label,
+                available_cols=columns,
+            ),
+        )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         """`x += ...` changes `x`, in place for a list (`rows += [...]`)."""
@@ -2372,6 +2519,9 @@ class Checker(ast.NodeVisitor):
             # Only chains rooted at a tracked frame or pandas can produce a
             # frame; skipping the rest is cheap (np.where(...), s.str.lower())
             self._eval_frame(node)
+        if isinstance(node.func, ast.Attribute):
+            # df.method(): not a column read (see _check_attribute_read)
+            self._skip_subscripts.add(id(node.func))
         self.generic_visit(node)
 
     def _apply_unpacked_column_assignment(self, target: ast.Tuple | ast.List) -> None:
@@ -3190,6 +3340,13 @@ class Checker(ast.NodeVisitor):
         tracker = self.dfs[target_ref.df_name]
 
         read_refs = extract(node.value)
+        if read_refs is not None and not all(
+            isinstance(ref.node, ast.Subscript)
+            or (ref.df_name in self.dfs and self._may_read_column(ref.node))
+            for ref in read_refs
+        ):
+            # An attribute that may not be a column read (np.pi, obj.value)
+            read_refs = None
         if read_refs is None:
             # Unknown RHS pattern - just add the column(s) without dependencies
             for col_name in target_ref.col_names:

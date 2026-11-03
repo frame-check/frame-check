@@ -35,6 +35,7 @@ import ast
 from frame_check_core.refs import ColumnRef
 
 # Individual extractors (for direct use)
+from .attribute import extract_attribute_ref
 from .binop import extract_column_refs_from_binop
 from .column import extract_column_ref, extract_single_column_ref
 
@@ -48,6 +49,7 @@ __all__ = [
     "Extractor",
     "extract",
     # Individual extractors (for direct use)
+    "extract_attribute_ref",
     "extract_column_ref",
     "extract_column_refs_from_binop",
     "extract_single_column_ref",

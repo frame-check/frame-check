@@ -619,3 +619,28 @@ df['total'] = df[0] + df[5]
     assert fc.diagnostics[0].message.startswith(
         "Cannot assign to df['total']: column 5 does not exist."
     )
+
+
+# --- EC-12: Attribute-style column access ---
+
+
+@pytest.mark.support(code="#EC-12")
+def test_ec_12_attribute_access():
+    """df.a reads column 'a'; df.zz raises AttributeError"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'a': [1], 'b': [2]})
+df['c'] = df.a + df.b
+df.c.sum()
+df.shape, df.T, df.sum()
+df.zz
+"""
+    fc = Checker.check(code)
+    assert fc.dfs["df"].columns["c"] == {"a", "b"}
+    assert [d.message.splitlines()[0] for d in fc.diagnostics] == [
+        "Column 'zz' does not exist on DataFrame 'df' (attribute access)."
+    ]
+    df = pd.DataFrame({"a": [1], "b": [2]})
+    df["c"] = df.a + df.b
+    with pytest.raises(AttributeError):
+        _ = df.zz

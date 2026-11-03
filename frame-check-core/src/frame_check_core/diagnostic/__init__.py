@@ -112,7 +112,7 @@ def _format_columns(cols: list[Label], max_display: int = 8) -> str:
     return f"{first}, ...+{remaining} more..., {last}"
 
 
-def df_is_not_declared(node: ast.Subscript) -> Diagnostic:
+def df_is_not_declared(node: ast.Subscript | ast.Attribute) -> Diagnostic:
     """
     Create a diagnostic for referencing an undeclared DataFrame.
 
@@ -142,7 +142,7 @@ def df_is_not_declared(node: ast.Subscript) -> Diagnostic:
 def wrong_assignment(
     write_col: Label,
     missing_cols: list[Label],
-    write_node: ast.Subscript,
+    write_node: ast.Subscript | ast.Attribute,
     df_name: str,
     available_cols: list[Label],
 ) -> Diagnostic:
@@ -216,7 +216,7 @@ def wrong_assignment(
 
 def wrong_read(
     col_name: Label,
-    node: ast.Subscript,
+    node: ast.Subscript | ast.Attribute,
     df_name: str,
     available_cols: list[Label],
 ) -> Diagnostic:
@@ -224,11 +224,12 @@ def wrong_read(
     Create a diagnostic for reading a non-existent column.
 
     Called when code reads from a column that doesn't exist, such as
-    `print(df['X'])` where 'X' is not a valid column.
+    `print(df['X'])` or `print(df.X)` where 'X' is not a valid column.
 
     Args:
         col_name: The column name being read (e.g., 'X').
-        node: The AST node for the subscript (for location info).
+        node: The AST node for the subscript or attribute (for location
+            info).
         df_name: The name of the DataFrame variable (e.g., 'df').
         available_cols: List of columns that actually exist on the DataFrame.
 
@@ -248,9 +249,11 @@ def wrong_read(
           |
           = available: Age, Email, Name
     """
-    lines: list[str] = [
-        f"Column {format_label(col_name)} does not exist on DataFrame '{df_name}'."
-    ]
+    header = f"Column {format_label(col_name)} does not exist on DataFrame '{df_name}'"
+    if isinstance(node, ast.Attribute):
+        # df.X: an AttributeError rather than a KeyError
+        header += " (attribute access)"
+    lines: list[str] = [f"{header}."]
 
     # Suggestion if similar column exists
     similar = zero_deps_jaro_winkler(col_name, available_cols)
@@ -265,7 +268,10 @@ def wrong_read(
         message="\n".join(lines),
         severity=Severity.ERROR,
         region=CodeRegion.from_ast_node(node=node),
-        name_suggestion=_quick_fix(col_name, similar),
+        # The quick fix replaces a quoted label, which attribute access lacks
+        name_suggestion=(
+            None if isinstance(node, ast.Attribute) else _quick_fix(col_name, similar)
+        ),
     )
 
 
