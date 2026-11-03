@@ -40,7 +40,12 @@ from frame_check_core.extractors import extract, extract_single_column_ref
 
 # Ensure pandas and dataframe handlers are registered
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
-from frame_check_core.handlers.models import DF, PD, Result, get_result
+from frame_check_core.handlers.dataframe import (
+    UNNAMED_INDEX,
+    reset_index_result,
+    set_index_keys,
+)
+from frame_check_core.handlers.models import DF, PD, Result, get_result, parse_args
 from frame_check_core.labels import Label, is_label, literal_label
 from frame_check_core.refs import ColumnRef
 from frame_check_core.tracker import Relaxed, Strict, Tracker
@@ -74,6 +79,7 @@ def _same_state(a: _State, b: _State) -> bool:
         elif (
             x.mode != y.mode
             or x.columns != y.columns
+            or x.index != y.index
             or pairs.setdefault(id(y), id(x)) != id(x)
         ):
             return False
@@ -98,11 +104,16 @@ def _state_signature(state: _State) -> tuple[object, ...]:
     """
     A summary of `state` that changes whenever a merge widens it.
 
-    Merging only adds columns and drops trackers and definitions.
+    Merging only adds columns and drops trackers, definitions and known
+    index names.
     """
     trackers, values, named, named_columns = state
     return (
-        {name: len(t.columns) for name, t in trackers.items() if t is not None},
+        {
+            name: (len(t.columns), t.index is None)
+            for name, t in trackers.items()
+            if t is not None
+        },
         {name for name, value in values.items() if value is not _MISSING},
         named,
         named_columns,
@@ -278,6 +289,40 @@ _INDEX_KEY_METHODS = frozenset(
 
 # Methods combining the frame with other frames passed as arguments
 _COMBINING_METHODS = frozenset({"merge", "join"})
+
+# Methods whose resulting frame has the receiver's index names (unless
+# `ignore_index=True` renumbers the rows)
+_INDEX_PRESERVING_METHODS = frozenset(
+    {
+        "abs",
+        "add_prefix",
+        "add_suffix",
+        "assign",
+        "astype",
+        "bfill",
+        "clip",
+        "copy",
+        "drop",
+        "drop_duplicates",
+        "dropna",
+        "eval",
+        "explode",
+        "ffill",
+        "fillna",
+        "filter",
+        "head",
+        "nlargest",
+        "nsmallest",
+        "query",
+        "rename",
+        "replace",
+        "round",
+        "sample",
+        "sort_index",
+        "sort_values",
+        "tail",
+    }
+)
 
 # Methods that may give a frame a named index
 _INDEX_CHANGING_METHODS = frozenset(
@@ -1303,6 +1348,9 @@ class Checker(ast.NodeVisitor):
             outer = saved_dfs[name]
             for column in copy.columns.keys() - outer.columns.keys():
                 outer.try_add(column)
+            if copy.index != outer.index:
+                # The function may change the index
+                outer.index = None
 
     def _is_frame_root(self, name: str | None) -> bool:
         """Whether a chain starting at `name` can evaluate to a frame."""
@@ -1505,7 +1553,25 @@ class Checker(ast.NodeVisitor):
         ):
             # The variable column is named after the columns axis
             returned_df = None
-        if method_name == "reset_index" and self._may_have_named_index(call):
+        index = None
+        if method_name == "reset_index" and isinstance(call.func, ast.Attribute):
+            index = self._known_index(call.func.value)
+        if index is not None and index != UNNAMED_INDEX:
+            # The index level names it turns into columns are known (the
+            # handler assumes an unnamed index)
+            argsv, keywordsv = parse_args(
+                call.args, call.keywords, self.definitions, self._frame_arg
+            )
+            updated, returned, _ = reset_index_result(
+                set(method.df.columns), index, argsv, keywordsv
+            )
+            updated_df = None if updated is None else DF(updated)
+            returned_df = None if returned is None else DF(returned)
+        elif (
+            method_name == "reset_index"
+            and index is None
+            and self._may_have_named_index(call)
+        ):
             # The index level names it turns into columns aren't known
             if returned_df is not None and returned_df.columns != method.df.columns:
                 returned_df = None
@@ -1732,11 +1798,76 @@ class Checker(ast.NodeVisitor):
         self._update_named_columns(target, value)
 
     def _update_named_index(self, target: str, value: ast.expr) -> None:
-        """Record whether the frame bound to `target` may have a named index."""
+        """
+        Record whether the frame bound to `target` may have a named index,
+        and the names of its index levels if they are known.
+        """
+        tracker = self.dfs.get(target)
+        if tracker is not None:
+            tracker.index = self._known_index(value)
         if self._index_may_be_named(value):
             self._named_index.add(target)
         else:
             self._named_index.discard(target)
+
+    def _known_index(self, expr: ast.expr) -> tuple[Label | None, ...] | None:
+        """
+        The names of the index levels of the frame `expr` evaluates to, if
+        known exactly (None for an unnamed level).
+
+        `set_index` with label keys names them after the keys, `reset_index`
+        restores an unnamed index, and `_INDEX_PRESERVING_METHODS` and row or
+        column selections keep the receiver's. A frame that can't have a
+        named index (see `_index_may_be_named`) has a single unnamed level.
+        Like there, only the spine is walked.
+        """
+        match expr:
+            case ast.Name(id=name):
+                tracker = self.dfs.get(name)
+                if tracker is not None and tracker.index is not None:
+                    return tracker.index
+                if tracker is None or name in self._named_index:
+                    return None
+                return UNNAMED_INDEX
+            case ast.NamedExpr(value=value):
+                return self._known_index(value)
+            case ast.Call(keywords=keywords) if any(kw.arg is None for kw in keywords):
+                # **kwargs may hold anything
+                return None
+            case ast.Call(func=ast.Attribute(value=inner, attr="set_index")):
+                keys = expr.args[0] if expr.args else _keyword(expr, "keys")
+                if keys is None or len(expr.args) > 1:
+                    return None
+                labels, complete = set_index_keys(get_result(keys, self.definitions))
+                if not complete:
+                    # A Series or array key: its name isn't known
+                    return None
+                append = _keyword(expr, "append")
+                if append is None or (
+                    isinstance(append, ast.Constant) and append.value is False
+                ):
+                    return tuple(labels)
+                if not (isinstance(append, ast.Constant) and append.value is True):
+                    return None
+                base = self._known_index(inner)
+                return None if base is None else (*base, *labels)
+            case ast.Call(func=ast.Attribute(attr="reset_index")):
+                if expr.args or _keyword(expr, "level") is not None:
+                    # Only some levels are moved
+                    return None
+                return UNNAMED_INDEX
+            case ast.Call(func=ast.Attribute(value=inner, attr=method)) if (
+                method in _INDEX_PRESERVING_METHODS
+            ):
+                if _keyword(expr, "ignore_index") is not None:
+                    return None
+                return self._known_index(inner)
+            case (
+                ast.Subscript(value=ast.Attribute(value=inner, attr="loc" | "iloc"))
+                | ast.Subscript(value=inner)
+            ) if not (isinstance(inner, ast.Attribute) and inner.attr in ("at", "iat")):
+                return self._known_index(inner)
+        return None if self._index_may_be_named(expr) else UNNAMED_INDEX
 
     def _index_may_be_named(self, expr: ast.expr) -> bool:
         """
@@ -2010,6 +2141,9 @@ class Checker(ast.NodeVisitor):
                 return False
             label, columns = frame
 
+        # The index names after an in-place call (e.g. set_index("a",
+        # inplace=True)), computed from the frame before it
+        index = self._known_index(call) if tracker is not None else None
         result = self._call_method(label, columns, call, method_name)
         if result is None:
             return False
@@ -2021,6 +2155,12 @@ class Checker(ast.NodeVisitor):
                 self._untrack(label)
             elif updated_df.columns != original_df.columns:
                 tracker.set_columns(updated_df.columns)
+            inplace = _keyword(call, "inplace")
+            if updated_df is not None and not (
+                inplace is None
+                or (isinstance(inplace, ast.Constant) and inplace.value is False)
+            ):
+                tracker.index = index
 
         if target is None:
             return True
@@ -2200,6 +2340,9 @@ class Checker(ast.NodeVisitor):
         """Flag the axis of a frame named in place, under every name."""
         flags.add(name)
         flags.update(self._aliases(name))
+        if flags is self._named_index and (tracker := self.dfs.get(name)):
+            # Its index names aren't known anymore
+            tracker.index = None
 
     def _bind_alias(self, target: str, source: str) -> None:
         """Make `target` refer to the same object as `source` (`df2 = df`)."""
@@ -2417,6 +2560,8 @@ class Checker(ast.NodeVisitor):
                 continue
             reused.add(id(base))
             base.columns = columns
+            indexes = {t.index for t in outcomes}
+            base.index = indexes.pop() if len(indexes) == 1 else None
             for name in group:
                 dfs[name] = base
 
@@ -2980,7 +3125,8 @@ class Checker(ast.NodeVisitor):
             # superset of the real ones
             if not _may_be_itself(value, var_name):
                 self._unshare(var_name)
-            # e.g. df = df.set_index("a"): still tracked, index now named
+            # Its index names aren't known (e.g. df = df.groupby("k").first())
+            self.dfs[var_name].index = None
             if self._index_may_be_named(value):
                 self._named_index.add(var_name)
             if self._columns_may_be_named(value):

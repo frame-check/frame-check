@@ -749,34 +749,120 @@ _RESET_INDEX_PARAMS = (
     "names",
 )
 
+# The index names of a frame whose index isn't known to be named
+UNNAMED_INDEX: tuple[Label | None, ...] = (None,)
+
+
+def reset_index_columns(
+    columns: set[Label],
+    index: tuple[Label | None, ...],
+    params: dict[str, Result],
+) -> set[Label] | None:
+    """
+    The columns of `df.reset_index(...)`, given the names of its index levels.
+
+    The levels become columns named after them (`names=` renames them); an
+    unnamed level is called "index" (or "level_0" when taken) if it's the
+    only one, else `level_<position>`. None when that can't be known: only
+    some levels are moved (`level=`), unresolved names, or a name that is
+    already a column (ValueError, unless allow_duplicates=True).
+    """
+    if params.get("drop") is True:
+        return set(columns)
+    if UNPACKED in params or params.get("level") is not None:
+        return None
+    names = params.get("names")
+    new: list[Label]
+    if names is None:
+        if len(index) == 1:
+            default = "level_0" if "index" in columns else "index"
+            new = [default if index[0] is None else index[0]]
+        else:
+            new = [f"level_{i}" if n is None else n for i, n in enumerate(index)]
+    elif is_label(names) and len(index) == 1:
+        new = [names]
+    elif (
+        isinstance(names, list)
+        and len(names) == len(index)
+        and all(is_label(n) for n in names)
+    ):
+        new = [n for n in names if is_label(n)]
+    else:
+        return None
+    if params.get("allow_duplicates") is not True and (
+        len(set(new)) < len(new) or columns & set(new)
+    ):
+        # "cannot insert a, already exists" (ValueError)
+        return None
+    return columns | set(new)
+
+
+def reset_index_result(
+    columns: set[Label],
+    index: tuple[Label | None, ...],
+    args: list[Result],
+    keywords: dict[str, Result],
+) -> DFFuncResult:
+    """`df.reset_index(...)` on a frame whose index levels are named `index`."""
+    params = bind_positional(args, keywords, _RESET_INDEX_PARAMS)
+    inplace = params.get("inplace") is True
+    new_columns = reset_index_columns(columns, index, params)
+    if new_columns is None:
+        return (None, None, None) if inplace else (columns, None, None)
+    if inplace:
+        return new_columns, None, None
+    return columns, new_columns, None
+
 
 @DF.register("reset_index")
 def df_reset_index(
     columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
-    params = bind_positional(args, keywords, _RESET_INDEX_PARAMS)
-    inplace = params.get("inplace") is True
+    # The index is assumed unnamed: a default index becomes "index" (or
+    # "level_0" when taken). The checker recomputes the result when the
+    # index names are known, and drops it when the index may be named.
+    return reset_index_result(columns, UNNAMED_INDEX, args, keywords)
 
-    if params.get("drop") is True:
-        new_columns = columns
-    elif params.get("level") is not None:
-        # Moves some index levels, whose names aren't tracked
-        return (None, None, None) if inplace else (columns, None, None)
-    else:
-        names = params.get("names")
-        if names is None:
-            # The index isn't tracked; a default index becomes "index" (or
-            # "level_0" when taken). A named index's column is typically
-            # still in the tracked columns, since set_index isn't tracked.
-            new_columns = columns | {"level_0" if "index" in columns else "index"}
-        elif is_label(names):
-            new_columns = columns | {names}
-        else:
-            return (None, None, None) if inplace else (columns, None, None)
 
-    if inplace:
-        return new_columns, None, None
-    return columns, new_columns, None
+def set_index_keys(keys: Result) -> tuple[list[Label], bool]:
+    """
+    The column labels among the keys of `df.set_index(keys)`.
+
+    Returns the labels and whether every key is one. Arrays, Series and
+    Index objects (or values that can't be resolved) are keys too, but don't
+    name columns.
+    """
+    if is_label(keys):
+        return [keys], True
+    if isinstance(keys, list):
+        labels = [key for key in keys if is_label(key)]
+        return labels, len(labels) == len(keys)
+    return [], False
+
+
+@DF.register("set_index")
+def df_set_index(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """
+    Handle df.set_index(keys, *, drop=True, append=False, inplace=False).
+
+    Label keys must be columns (KeyError, even for an index level name); they
+    become index levels and are removed from the columns unless drop=False.
+    Unresolved keys may name columns too, so keeping them is a superset.
+    """
+    if UNPACKED in keywords:
+        return columns, None, None
+    labels, _ = set_index_keys(idx_or_key(args, keywords, idx=0, key="keys"))
+    error = None
+    if missing := [label for label in labels if label not in columns]:
+        error = IllegalAccess(missing=list(dict.fromkeys(missing)))
+    new_columns = columns
+    if keywords.get("drop", True) is not False:
+        new_columns = columns - set(labels)
+    if keywords.get("inplace") is True:
+        return new_columns, None, error
+    return columns, new_columns, error
 
 
 @DF.register("reindex")

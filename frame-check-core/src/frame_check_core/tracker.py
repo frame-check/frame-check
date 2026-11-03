@@ -14,11 +14,14 @@ class Tracker[M: Strict | Relaxed]:
     In 'relaxed' mode: Missing dependencies are auto-created, never returns errors.
     """
 
-    __slots__ = ("_is_strict", "columns", "id_", "mode")
+    __slots__ = ("_is_strict", "columns", "id_", "index", "mode")
 
     def __init__(self, id_: str, mode: M = "strict") -> None:  # type: ignore[assignment]
         self.id_ = id_
         self.columns: dict[Label, set[Label]] = {}
+        # The names of the index levels (None for an unnamed level), when
+        # known exactly, e.g. ("a",) after set_index("a"); None if not known
+        self.index: tuple[Label | None, ...] | None = None
         self.mode = mode
         self._is_strict = mode == "strict"
 
@@ -157,6 +160,7 @@ class Tracker[M: Strict | Relaxed]:
         """Return an independent copy of this tracker."""
         tracker: Tracker[M] = Tracker(self.id_, mode=self.mode)
         tracker.columns = {col: set(deps) for col, deps in self.columns.items()}
+        tracker.index = self.index
         return tracker
 
     @classmethod

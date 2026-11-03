@@ -125,12 +125,7 @@ JOIN_CASES = [
 @pytest.mark.support(code="#CAM-13")
 @pytest.mark.parametrize("expr", JOIN_CASES)
 def test_cam_13_join_matches_pandas(expr: str):
-    if "set_index" in expr:
-        # set_index isn't tracked; compare with the equivalent frame
-        expr_checked = expr.replace('R.set_index("key")', 'R[["b", "v"]]')
-    else:
-        expr_checked = expr
-    assert _checker_columns(expr_checked) == _pandas_columns(expr)
+    assert _checker_columns(expr) == _pandas_columns(expr)
 
 
 @pytest.mark.support(code="#CAM-13-1")
