@@ -39,12 +39,14 @@ from frame_check_core.diagnostic.region import CodeRegion
 from frame_check_core.extractors import extract, extract_single_column_ref
 
 # Ensure pandas and dataframe handlers are registered
+from frame_check_core.handlers import groupby
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
 from frame_check_core.handlers.dataframe import (
     UNNAMED_INDEX,
     reset_index_result,
     set_index_keys,
 )
+from frame_check_core.handlers.groupby import GroupBy, Indexed
 from frame_check_core.handlers.models import DF, PD, Result, get_result, parse_args
 from frame_check_core.labels import Label, is_label, literal_label
 from frame_check_core.refs import ColumnRef
@@ -1040,6 +1042,8 @@ class Checker(ast.NodeVisitor):
         # _eval_frame results by node id, so each expression's diagnostics
         # are reported once however many code paths evaluate it
         self._frames: dict[int, tuple[str, set[Label]] | None] = {}
+        # _eval_grouped results by node id
+        self._grouped: dict[int, tuple[str, str, GroupBy | Indexed] | None] = {}
         # Method calls already run through a handler (see visit_Call)
         self._evaluated_calls: set[int] = set()
         self.diagnostics: list[diagnostic.Diagnostic] = []
@@ -1653,6 +1657,12 @@ class Checker(ast.NodeVisitor):
                     return None
                 return f"{frame[0]}.{window[1]}(...).{method_name}(...)", frame[1]
             case ast.Call(func=ast.Attribute(value=inner, attr=method_name)):
+                if (grouped := self._eval_grouped(expr)) is not None:
+                    # df.groupby("k"), df.groupby("k").sum(), s.reset_index()
+                    match grouped:
+                        case (str(label), _, Indexed(columns=frozenset() as cols)):
+                            return label, set(cols)
+                    return None
                 frame = self._eval_frame(inner)
                 if frame is None:
                     return None
@@ -1745,6 +1755,153 @@ class Checker(ast.NodeVisitor):
             return None
         label = ast.unparse(expr)
         return (label if len(label) <= 40 else "(...)"), columns
+
+    def _eval_grouped(
+        self, expr: ast.expr
+    ) -> tuple[str, str, GroupBy | Indexed] | None:
+        """
+        Evaluate a GroupBy, or a groupby result whose index names are known.
+
+        That is `df.groupby("k")` and its selections (`[["a"]]`, `["a"]`),
+        their aggregations (`.sum()`, `.agg(...)`, `.size()`), counts
+        (`df["a"].value_counts()`) and the frames made of such results with
+        `reset_index()` and `to_frame()`. Unknown labels in selections and
+        aggregations raise KeyError, so they are reported (once). Results
+        are cached per node.
+
+        Returns:
+            A (label, frame label, value) triple, where the label describes
+            the expression and the frame label the grouped frame, for
+            diagnostics, or None if `expr` isn't such a value.
+        """
+        key = id(expr)
+        if key in self._grouped:
+            return self._grouped[key]
+        result = self._grouped[key] = self._eval_grouped_uncached(expr)
+        return result
+
+    def _eval_grouped_uncached(
+        self, expr: ast.expr
+    ) -> tuple[str, str, GroupBy | Indexed] | None:
+        """Evaluate `expr` without the cache; see `_eval_grouped`."""
+        match expr:
+            case ast.Call(func=ast.Attribute(value=inner, attr="groupby")):
+                frame = self._eval_frame(inner)
+                if frame is None:
+                    return None
+                label, columns = frame
+                # Reports a missing key
+                self._call_method(label, columns, expr, "groupby")
+                args, keywords = parse_args(expr.args, expr.keywords, self.definitions)
+                gb = groupby.groupby_of(columns, args, keywords)
+                return f"{label}.groupby(...)", label, gb
+            case ast.Subscript(value=inner, slice=key, ctx=ast.Load()):
+                match self._eval_grouped(inner):
+                    case (str(label), str(frame_label), GroupBy() as gb) if (
+                        gb.selection is None
+                    ):
+                        pass
+                    case _:
+                        return None
+                single = literal_label(key)
+                if single is not None:
+                    labels = [single]
+                elif isinstance(key, ast.List):
+                    if (listed := _constant_labels(key.elts)) is None:
+                        return None
+                    labels = listed
+                else:
+                    return None
+                missing = [col for col in labels if col not in gb.columns]
+                if missing and id(expr) not in self._evaluated_calls:
+                    self._evaluated_calls.add(id(expr))
+                    self._report(
+                        _root_name(expr),
+                        diagnostic.missing_columns(
+                            action=f"{label}[...]",
+                            missing_cols=missing,
+                            node=expr,
+                            df_name=frame_label,
+                            available_cols=list(gb.columns),
+                        ),
+                    )
+                if missing:
+                    return None
+                return (
+                    f"{label}[...]",
+                    frame_label,
+                    groupby.select(gb, labels, series=single is not None),
+                )
+            case ast.Call(func=ast.Attribute(value=inner, attr=method)):
+                return self._eval_grouped_call(expr, inner, method)
+        return None
+
+    def _eval_grouped_call(
+        self, call: ast.Call, receiver: ast.expr, method: str
+    ) -> tuple[str, str, GroupBy | Indexed] | None:
+        """`_eval_grouped` for `receiver.method(...)`."""
+        gb: GroupBy | None = None
+        if method in groupby.METHODS:
+            match self._eval_grouped(receiver):
+                case (str(label), str(frame_label), GroupBy() as gb):
+                    pass
+            if gb is not None:
+                args, keywords = parse_args(call.args, call.keywords, self.definitions)
+                value, missing = groupby.aggregate(gb, method, args, keywords)
+                if missing and id(call) not in self._evaluated_calls:
+                    self._evaluated_calls.add(id(call))
+                    available = gb.selection if gb.selection is not None else gb.columns
+                    self._report(
+                        _root_name(call),
+                        diagnostic.missing_columns(
+                            action=f"{label}.{method}()",
+                            missing_cols=missing,
+                            node=call,
+                            region=CodeRegion.from_method_call(node=call),
+                            df_name=frame_label,
+                            available_cols=list(available),
+                        ),
+                    )
+                if value is None:
+                    return None
+                return f"{label}.{method}(...)", frame_label, value
+
+        if method in ("reset_index", "to_frame"):
+            match self._eval_grouped(receiver):
+                case (str(label), str(frame_label), Indexed() as indexed):
+                    pass
+                case _:
+                    return None
+            args, keywords = parse_args(call.args, call.keywords, self.definitions)
+            if method == "reset_index":
+                result = groupby.reset_index(indexed, args, keywords)
+            else:
+                result = groupby.to_frame(indexed, args, keywords)
+            if result is None:
+                return None
+            return f"{label}.{method}(...)", frame_label, result
+
+        if method == "value_counts":
+            args, keywords = parse_args(call.args, call.keywords, self.definitions)
+            match receiver:
+                case ast.Subscript(value=frame_expr, slice=key) if (
+                    column := literal_label(key)
+                ) is not None:
+                    # df["a"].value_counts()
+                    frame = self._eval_frame(frame_expr)
+                    if frame is None or column not in frame[1]:
+                        return None
+                    counts = groupby.series_value_counts(column, args, keywords)
+                case _:
+                    # df.value_counts(subset)
+                    frame = self._eval_frame(receiver)
+                    if frame is None:
+                        return None
+                    counts = groupby.frame_value_counts(frame[1], args, keywords)
+            if counts is None:
+                return None
+            return f"{frame[0]}.value_counts(...)", frame[0], counts
+        return None
 
     def _select(
         self,
@@ -1897,8 +2054,20 @@ class Checker(ast.NodeVisitor):
                     args=args,
                     keywords=keywords,
                 ):
-                    if method in _INDEX_CHANGING_METHODS:
+                    if method in _INDEX_CHANGING_METHODS or method in (
+                        "groupby",
+                        "value_counts",
+                    ):
+                        # Aggregations are indexed by the group keys,
+                        # counts by the counted columns
                         return True
+                    if (
+                        method == "reset_index"
+                        and not args
+                        and all(kw.arg not in ("level", None) for kw in keywords)
+                    ):
+                        # Every level is moved out: a default index
+                        return False
                     if method in _COMBINING_METHODS and self._any_named_frame(
                         args, keywords
                     ):
@@ -2126,6 +2295,16 @@ class Checker(ast.NodeVisitor):
                 pass
             case _:
                 return False
+
+        if (grouped := self._eval_grouped(call)) is not None:
+            # A GroupBy, or an aggregation (only frames are bound)
+            if target is not None:
+                match grouped:
+                    case (_, _, Indexed(columns=frozenset() as cols)):
+                        self._bind_frame(target, call, cols)
+                    case _:
+                        self.dfs.pop(target, None)
+            return True
 
         tracker = None
         columns: Iterable[Label]
@@ -2652,6 +2831,7 @@ class Checker(ast.NodeVisitor):
                 del self.diagnostics[mark:]
                 for key in node_ids:
                     self._frames.pop(key, None)
+                    self._grouped.pop(key, None)
                     self._evaluated_calls.discard(key)
                     self._skip_subscripts.discard(key)
 
@@ -2773,6 +2953,7 @@ class Checker(ast.NodeVisitor):
             for child in ast.walk(stmt):
                 key = id(child)
                 self._frames.pop(key, None)
+                self._grouped.pop(key, None)
                 self._evaluated_calls.discard(key)
                 self._skip_subscripts.discard(key)
 
@@ -3250,6 +3431,10 @@ class Checker(ast.NodeVisitor):
                 if (frame := self._eval_frame(inner)) is not None:
                     self._select(frame, [column], node, ".at[...]")
                 return self.generic_visit(node)
+
+        # Selections on a GroupBy: df.groupby("k")[["a", "b"]]
+        if isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Call):
+            self._eval_grouped(node)
 
         # Column subsets: df[["A", "B"]], df.loc[:, ["A"]] (validated while
         # evaluating). Only reads: assigning to df.loc[:, [...]] may add columns.
