@@ -289,6 +289,13 @@ description = "The result has the union of both frames' columns."
 tested = true
 supported = true
 
+[column_assignment_methods.cam_27]
+title = "From groupby aggregation"
+code = """df.groupby('A').agg(total=('B', 'sum')).reset_index()"""
+description = "Creates a DataFrame whose columns are the aggregated (and, after reset_index or with as_index=False, the key) columns."
+tested = true
+supported = true
+
 [column_removal_methods]
 
 [column_removal_methods.crm_1]

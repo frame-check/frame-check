@@ -125,7 +125,7 @@ AGGREGATION_CASES = [
 ]
 
 
-@pytest.mark.support(code="#CAM-26")
+@pytest.mark.support(code="#CAM-27")
 @pytest.mark.parametrize("expr", AGGREGATION_CASES)
 def test_cam_26_groupby_aggregation_matches_pandas(expr: str):
     assert _checker_columns(expr) == _pandas_columns(expr)

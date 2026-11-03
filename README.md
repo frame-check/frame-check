@@ -174,6 +174,7 @@ Each component should then have a README.md file with instructions on how to run
 | <a id="CAM-24"></a>CAM-24 | From Pd.Get_Dummies      | df = pd.get_dummies(df, columns=['A'])                | Creates multiple binary indicator columns from categorical columns.                                                                 | ✅          |
 | <a id="CAM-25"></a>CAM-25 | Update Method            | df.update(other_df[['A']])                            | Updates existing columns with values from another DataFrame.                                                                        | ✅          |
 | <a id="CAM-26"></a>CAM-26 | Combine_First            | df = df.combine_first(other)                          | The result has the union of both frames' columns.                                                                                   | ✅          |
+| <a id="CAM-27"></a>CAM-27 | From Groupby Aggregation | df.groupby('A').agg(total=('B', 'sum')).reset_index() | Creates a DataFrame whose columns are the aggregated (and, after reset_index or with as_index=False, the key) columns.              | ✅          |
 
 ### column_removal_methods
 
