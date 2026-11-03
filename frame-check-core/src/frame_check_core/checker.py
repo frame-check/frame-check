@@ -264,7 +264,16 @@ def _root_name(expr: ast.expr) -> str | None:
 
 # Methods whose keys may name index levels as well as columns
 _INDEX_KEY_METHODS = frozenset(
-    {"groupby", "merge", "join", "sort_values", "query", "eval", "pivot_table"}
+    {
+        "groupby",
+        "merge",
+        "join",
+        "sort_values",
+        "query",
+        "eval",
+        "pivot_table",
+        "value_counts",
+    }
 )
 
 # Methods combining the frame with other frames passed as arguments
@@ -3083,6 +3092,18 @@ class Checker(ast.NodeVisitor):
         # Skip if already handled in visit_Assign
         if id(node) in self._skip_subscripts:
             return self.generic_visit(node)
+
+        # A scalar read: df.at[row, "A"] raises KeyError unless "A" is a
+        # column (whatever the index, even a MultiIndex)
+        match node:
+            case ast.Subscript(
+                value=ast.Attribute(value=inner, attr="at"),
+                slice=ast.Tuple(elts=[_, ast.Constant() as column]),
+                ctx=ast.Load(),
+            ) if literal_label(column) is not None:
+                if (frame := self._eval_frame(inner)) is not None:
+                    self._select(frame, [column], node, ".at[...]")
+                return self.generic_visit(node)
 
         # Column subsets: df[["A", "B"]], df.loc[:, ["A"]] (validated while
         # evaluating). Only reads: assigning to df.loc[:, [...]] may add columns.

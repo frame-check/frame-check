@@ -481,6 +481,57 @@ def df_dropna(
     return _same_columns(columns, args, keywords, required=subset)
 
 
+@DF.register("explode")
+def df_explode(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # The columns to explode must exist (KeyError, even for an index level)
+    column = idx_or_key(args, keywords, idx=0, key="column")
+    return _same_columns(columns, args, keywords, required=column)
+
+
+@DF.register("duplicated")
+def df_duplicated(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A boolean Series; the subset labels must be columns (KeyError)
+    subset = idx_or_key(args, keywords, idx=0, key="subset")
+    _, _, error = _same_columns(columns, args, keywords, required=subset)
+    return columns, None, error
+
+
+@DF.register("value_counts")
+def df_value_counts(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A Series. The subset is grouped by, like groupby keys: a single label
+    # must be a column or an index level (KeyError). A list isn't checked: one
+    # as long as the frame is used as group labels instead.
+    subset = idx_or_key(args, keywords, idx=0, key="subset")
+    error = None
+    if is_label(subset) and subset not in columns:
+        error = IllegalAccess(missing=[subset])
+    return columns, None, error
+
+
+# Writers whose columns= selects the columns to write: every label must be a
+# column (KeyError). A string is iterated over, so only lists are checked.
+@DF.register("to_csv")
+@DF.register("to_excel")
+@DF.register("to_html")
+@DF.register("to_string")
+def df_writer(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    selected = keywords.get("columns")
+    error = None
+    if isinstance(selected, list):
+        labels = [label for label in selected if is_label(label)]
+        if missing := [label for label in labels if label not in columns]:
+            error = IllegalAccess(missing=list(dict.fromkeys(missing)))
+    return columns, None, error
+
+
 @DF.register("nlargest")
 @DF.register("nsmallest")
 def df_nlargest_nsmallest(
