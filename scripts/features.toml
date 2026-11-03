@@ -446,3 +446,10 @@ code = """df = pd.DataFrame({0: [1], 1: [2]})"""
 description = "Integer labels from int keys, positional data or header=None; 0 != '0'."
 tested = true
 supported = true
+
+[edge_cases.ec_12]
+title = "Shape-preserving methods and operators"
+code = """d = df.shift(); d = df * 2; d = df.rolling(3).mean()"""
+description = "Element-wise, cumulative and window results keep the columns (corr/describe/agg a subset)."
+tested = true
+supported = true
