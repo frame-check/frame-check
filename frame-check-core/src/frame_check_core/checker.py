@@ -288,7 +288,7 @@ _INDEX_KEY_METHODS = frozenset(
 )
 
 # Methods combining the frame with other frames passed as arguments
-_COMBINING_METHODS = frozenset({"merge", "join"})
+_COMBINING_METHODS = frozenset({"merge", "join", "combine_first"})
 
 # Methods whose resulting frame has the receiver's index names (unless
 # `ignore_index=True` renumbers the rows)

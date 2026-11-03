@@ -683,6 +683,17 @@ def df_merge(
     return columns, merged, error
 
 
+@DF.register("combine_first")
+def df_combine_first(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # The union of both frames' columns (and rows)
+    other = idx_or_key(args, keywords, idx=0, key="other")
+    if not isinstance(other, DF) or UNPACKED in keywords:
+        return columns, None, None
+    return columns, columns | other.columns, None
+
+
 _JOIN_PARAMS = ("on", "how", "lsuffix", "rsuffix", "sort", "validate")
 
 
