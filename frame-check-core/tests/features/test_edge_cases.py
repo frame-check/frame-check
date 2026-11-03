@@ -680,3 +680,67 @@ df['D']
     fc = Checker.check(code)
     assert "df" not in fc.dfs
     assert fc.diagnostics == []
+
+
+# --- EC-16: Labels from named constants and loops ---
+
+
+@pytest.mark.support(code="#EC-16")
+def test_ec_16_named_constant_collections():
+    """cols = ['A', 'X']; df[cols], df.drop(columns=cols); c = 'X'; df[c]"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'A': [1], 'B': [2]})
+cols = ['A', 'X']
+c = 'Y'
+df[cols]
+df.loc[:, cols]
+df.drop(columns=cols)
+df[c]
+"""
+    fc = Checker.check(code)
+    assert len(fc.diagnostics) == 4
+    assert all("'X'" in d.message for d in fc.diagnostics[:3])
+    assert "'Y'" in fc.diagnostics[3].message
+
+
+@pytest.mark.support(code="#EC-16")
+def test_ec_16_loops_over_literal_collections():
+    """for c in ['A', 'X']: df[c]; [df[c] for c in cols]; df[c] = ... adds each label"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'A': [1], 'B': [2]})
+for c in ['A', 'X']:
+    print(df[c].sum())
+totals = [df[c].sum() for c in ('B', 'Y')]
+for c in ['C', 'D']:
+    df[c] = 0
+df['C'] + df['D']
+for c in df.columns:
+    df[c]
+"""
+    fc = Checker.check(code)
+    assert len(fc.diagnostics) == 2
+    assert "'X'" in fc.diagnostics[0].message
+    assert "'Y'" in fc.diagnostics[1].message
+    assert set(fc.dfs["df"].columns) == {"A", "B", "C", "D"}
+
+
+@pytest.mark.support(code="#EC-16")
+def test_ec_16_guarded_or_changed_labels_stay_silent():
+    """Guarded reads (if c in df), lists changed in place or passed on are unknown"""
+    code = """
+import pandas as pd
+df = pd.DataFrame({'A': [1], 'B': [2]})
+for c in ['A', 'X']:
+    if c in df.columns:
+        df[c] = df[c].fillna(0)
+cols = ['A', 'X']
+cols.remove('X')
+df[cols]
+other = ['A', 'Y']
+fix(other)
+df[other]
+"""
+    fc = Checker.check(code)
+    assert fc.diagnostics == []

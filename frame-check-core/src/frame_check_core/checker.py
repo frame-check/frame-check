@@ -29,9 +29,12 @@ Example:
 """
 
 import ast
+import dataclasses
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Self
 
@@ -49,9 +52,17 @@ from frame_check_core.handlers.dataframe import (
     set_index_keys,
 )
 from frame_check_core.handlers.groupby import GroupBy, Indexed
-from frame_check_core.handlers.models import DF, PD, Result, get_result, parse_args
+from frame_check_core.handlers.models import (
+    DF,
+    PD,
+    LoopLabels,
+    Pending,
+    Result,
+    Unknown,
+    get_result,
+    parse_args,
+)
 from frame_check_core.labels import Label, is_label, literal_label
-from frame_check_core.refs import ColumnRef
 from frame_check_core.tracker import Relaxed, Strict, Tracker
 
 # Marks a name that has no definition (None is a valid definition)
@@ -353,6 +364,414 @@ def _constant_labels(elts: list[ast.expr]) -> list[Label] | None:
             return None
         values.append(label)
     return values or None
+
+
+# Builtins that only read a collection passed to them (`len(cols)`)
+_READING_BUILTINS = frozenset(
+    {
+        "len",
+        "sorted",
+        "list",
+        "tuple",
+        "set",
+        "frozenset",
+        "print",
+        "enumerate",
+        "zip",
+        "reversed",
+        "any",
+        "all",
+        "min",
+        "max",
+        "str",
+        "repr",
+    }
+)
+
+# Methods of a list or dict that don't change it (`cols.index("a")`)
+_READING_METHODS = frozenset({"copy", "index", "count", "keys", "values", "items"})
+
+# pandas methods taking labels, which neither keep nor change a list passed
+# to them (`df.drop(columns=cols)`). Methods calling user code (apply, pipe,
+# agg, ...) aren't included: the code may change the list.
+_LABEL_METHODS = frozenset(
+    {
+        "drop",
+        "sort_values",
+        "sort_index",
+        "drop_duplicates",
+        "dropna",
+        "duplicated",
+        "nlargest",
+        "nsmallest",
+        "reindex",
+        "filter",
+        "groupby",
+        "set_index",
+        "reset_index",
+        "melt",
+        "pivot",
+        "pivot_table",
+        "value_counts",
+        "explode",
+        "merge",
+        "join",
+        "isin",
+        "astype",
+        "rename",
+        "fillna",
+        "stack",
+        "unstack",
+        "select_dtypes",
+    }
+)
+
+
+@dataclass(slots=True)
+class _NameUses:
+    """
+    How each name is bound and used anywhere in a module or function; see
+    `_scan_names`.
+
+    Attributes:
+        bindings: How many times each name is bound (assignments, loop
+            targets, parameters, imports, ...), in nested scopes too.
+        escaped: Names used other than by reading them (see `_scan_names`):
+            a list or dict they hold may be changed in place, or shared
+            with another name or a function that may change it.
+    """
+
+    bindings: Counter[str] = dataclasses.field(default_factory=Counter)
+    escaped: set[str] = dataclasses.field(default_factory=set)
+
+
+# Node types `_scan_names` only walks through
+_SCAN_PASSIVE = frozenset(
+    {
+        ast.Attribute,
+        ast.keyword,
+        ast.Load,
+        ast.Store,
+        ast.Del,
+        ast.alias,
+        ast.arguments,
+        ast.Return,
+        ast.Starred,
+        ast.Dict,
+        ast.JoinedStr,
+        ast.Slice,
+        ast.Module,
+        ast.Await,
+        ast.Lambda,
+    }
+)
+
+# The child fields `_scan_names` walks, by node type (no `ctx`, `op`, `ops`)
+_SCAN_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _scan_names(tree: ast.AST) -> _NameUses:
+    """
+    Find how the names of `tree` are bound and used, for `_NameUses`.
+
+    A list held by a name may change in place without the name being
+    rebound: through the name (`cols.append("x")`, `cols[0] = "x"`, `cols
+    += [...]`), or through another reference to the same object (`other =
+    cols`, `f(cols)`, `{"k": cols}`, `return cols`, ...), possibly in a
+    function that runs at any later point. Following every reference is
+    out of reach, so this is syntactic and conservative: any use of a name
+    other than a known read makes it escaped, wherever it is in the scope
+    (nested scopes included).
+
+    Reads are: a subscript key (`df[cols]`, `df.loc[:, cols]`) or the value
+    of a subscript read (`cols[0]`), the iterable of a loop or
+    comprehension, an argument of a reading builtin (`len`, `sorted`, ...)
+    that the file doesn't rebind, of a pandas function (`pd.DataFrame(data,
+    columns=cols)`) or of a label-taking pandas method (`df.drop(columns=
+    cols)`), the receiver of a non-mutating method (`cols.index("a")`,
+    `mapping.items()`), membership and equality tests, an operand of a
+    binary operator or unpacking (`cols + ["x"]`, `[*cols]`, which copy),
+    an f-string part, and truthiness tests (`if cols:`).
+    """
+    uses = _NameUses()
+    bindings, escaped = uses.bindings, uses.escaped
+    # pandas module aliases and names imported from pandas
+    modules: set[str] = set()
+    functions: set[str] = set()
+    reads: set[int] = set()
+    # Calls whose arguments are read if the function turns out to be a
+    # reading builtin, a pandas function or a function of a pandas module
+    calls: list[tuple[str, bool, list[ast.expr]]] = []
+    loads: list[ast.Name] = []
+
+    def read(*exprs: ast.expr) -> None:
+        for expr in exprs:
+            if type(expr) is ast.Starred:
+                expr = expr.value
+            if type(expr) is ast.Name:
+                reads.add(id(expr))
+
+    def bind(name: str) -> None:
+        bindings[name] += 1
+
+    def _scan_node(node: ast.AST) -> None:
+        match node:
+            case ast.Subscript(value=value, slice=key, ctx=ctx):
+                read(key)
+                if type(key) is ast.Tuple:
+                    read(*key.elts)
+                if type(ctx) is ast.Load:
+                    read(value)
+            case ast.Call(func=func, args=args, keywords=keywords):
+                arguments = [*args, *(kw.value for kw in keywords)]
+                match func:
+                    case ast.Name(id=function):
+                        calls.append((function, False, arguments))
+                    case ast.Attribute(value=receiver, attr=method):
+                        if method in _LABEL_METHODS:
+                            read(*arguments)
+                        if method in _READING_METHODS:
+                            read(receiver)
+                        if type(receiver) is ast.Name:
+                            calls.append((receiver.id, True, arguments))
+                # f(*cols) unpacks a copy
+                read(*(arg for arg in args if type(arg) is ast.Starred))
+            case (
+                ast.For(iter=value)
+                | ast.AsyncFor(iter=value)
+                | ast.comprehension(iter=value)
+                | ast.FormattedValue(value=value)
+                | ast.Expr(value=value)
+                | ast.UnaryOp(op=ast.Not(), operand=value)
+                | ast.If(test=value)
+                | ast.While(test=value)
+                | ast.IfExp(test=value)
+                | ast.Assert(test=value)
+            ):
+                read(value)
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                for op, lhs, rhs in zip(ops, [left, *comparators], comparators):
+                    if type(op) is ast.In or type(op) is ast.NotIn:
+                        read(rhs)
+                    elif isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                        read(lhs, rhs)
+            case ast.BinOp(left=left, right=right):
+                read(left, right)
+            case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
+                read(*(elt for elt in elts if type(elt) is ast.Starred))
+            case ast.Assign(targets=targets, value=value):
+                if all(
+                    type(t) is ast.Attribute and t.attr in ("columns", "index")
+                    for t in targets
+                ):
+                    # df.columns = cols: pandas makes an Index of a copy
+                    read(value)
+                if len(targets) > 1:
+                    # a = b = []: one list under two names
+                    for target in targets:
+                        _collect_target_names(target, escaped)
+            case ast.NamedExpr(target=ast.Name(id=name)):
+                # The value is also the expression's: `x = (cols := [...])`
+                escaped.add(name)
+            case ast.AugAssign(target=ast.Name(id=name)):
+                # cols += [...] extends the list in place
+                escaped.add(name)
+            case (
+                ast.arg(arg=name)
+                | ast.FunctionDef(name=name)
+                | ast.AsyncFunctionDef(name=name)
+                | ast.ClassDef(name=name)
+                | ast.ExceptHandler(name=str(name))
+                | ast.MatchAs(name=str(name))
+                | ast.MatchStar(name=str(name))
+                | ast.MatchMapping(rest=str(name))
+            ):
+                bind(name)
+            case ast.Import(names=aliases):
+                for alias in aliases:
+                    bind(alias.asname or alias.name.partition(".")[0])
+                    if alias.name == "pandas":
+                        modules.add(alias.asname or alias.name)
+            case ast.ImportFrom(names=aliases, module=module):
+                for alias in aliases:
+                    bind(alias.asname or alias.name)
+                    if module == "pandas":
+                        functions.add(alias.asname or alias.name)
+
+    # A hand-written walk (each parent before its children, like ast.walk,
+    # which is much slower)
+    stack: list[ast.AST] = [tree]
+    pop, push = stack.pop, stack.append
+    while stack:
+        node = pop()
+        t = type(node)
+        if t is ast.Name:
+            assert isinstance(node, ast.Name)
+            if type(node.ctx) is ast.Load:
+                loads.append(node)
+            else:
+                bindings[node.id] += 1
+            continue
+        if t is ast.Constant:
+            continue
+        if t not in _SCAN_PASSIVE:
+            _scan_node(node)
+        fields = _SCAN_FIELDS.get(t)
+        if fields is None:
+            fields = _SCAN_FIELDS[t] = tuple(
+                f for f in t._fields if f not in ("ctx", "op", "ops")
+            )
+        for name in fields:
+            value = getattr(node, name, None)
+            if type(value) is list:
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        push(item)
+            elif isinstance(value, ast.AST):
+                push(value)
+    for function, is_module, arguments in calls:
+        if is_module:
+            if function in modules:
+                read(*arguments)
+        elif function in functions or (
+            function in _READING_BUILTINS and bindings[function] == 0
+        ):
+            read(*arguments)
+    escaped.update(name.id for name in loads if id(name) not in reads)
+    return uses
+
+
+# Statements and expressions in a loop body that may skip what follows for
+# some iterations, stop the loop, or run code later
+_SKIPPING_NODES = (
+    ast.Break,
+    ast.Continue,
+    ast.Return,
+    ast.Raise,
+    ast.Try,
+    ast.TryStar,
+    ast.With,
+    ast.AsyncWith,
+    ast.Yield,
+    ast.YieldFrom,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.Global,
+    ast.Nonlocal,
+)
+
+
+def _mentions(node: ast.AST, names: set[str], frames: Iterable[str]) -> bool:
+    """
+    Whether `node` uses one of `names`, other than as the key of a column
+    read on one of `frames` (`df[c]`, see `_reads_every_label`).
+    """
+    keys = {
+        id(child.slice)
+        for child in ast.walk(node)
+        if isinstance(child, ast.Subscript)
+        and isinstance(child.value, ast.Name)
+        and child.value.id in frames
+    }
+    return any(
+        isinstance(child, ast.Name) and child.id in names and id(child) not in keys
+        for child in ast.walk(node)
+    )
+
+
+def _reads_every_label(
+    nodes: list[ast.stmt] | list[ast.expr], targets: set[str], frames: Iterable[str]
+) -> bool:
+    """
+    Whether a loop body (or comprehension element) reads `df[c]` with every
+    label its targets `c` take, whenever the read is reached in the code
+    shape alone.
+
+    It isn't if a condition depends on a target, directly or through a
+    name assigned from it (`if c in df:`, `ok = c in df; if ok:`,
+    `mapping[c] and df[c]`), or a nested loop iterates over something
+    depending on it, so the read may be skipped for some labels. Nor if
+    the body may stop early or skip a part (`break`, `continue`, `return`,
+    `raise`, `try`, `with`, `yield`), runs code later (functions, lambdas)
+    or rebinds a target.
+
+    A condition reading `df[c]` itself (`if df[c].sum() > 0:`) doesn't
+    count when `df` is the only frame read with the targets: the condition
+    raises for a label `df` lacks, before any read it guards.
+    """
+    # The frames read with a target as key, in any form (df[c], df.loc[:,
+    # c], df.assign(...)[c])
+    read_frames: set[str | None] = set()
+    for node in nodes:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Subscript) and _references_any(
+                child.slice, targets
+            ):
+                root = child.value
+                while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
+                    root = root.func if isinstance(root, ast.Call) else root.value
+                read_frames.add(root.id if isinstance(root, ast.Name) else None)
+    frame = next(iter(read_frames)) if len(read_frames) == 1 else None
+    frames = {frame} if frame is not None and frame in frames else set()
+    tainted = set(targets)
+    assignments: list[tuple[list[ast.expr], ast.expr]] = []
+    tests: list[ast.AST] = []
+    for node in nodes:
+        for child in ast.walk(node):
+            if isinstance(child, _SKIPPING_NODES):
+                return False
+            match child:
+                case ast.Name(id=name, ctx=ast.Store() | ast.Del()) if name in targets:
+                    return False
+                case ast.Assign(targets=assigned, value=value):
+                    assignments.append((assigned, value))
+                case (
+                    ast.AugAssign(target=target, value=value)
+                    | ast.AnnAssign(target=target, value=ast.expr() as value)
+                ):
+                    assignments.append(([target], value))
+                case ast.NamedExpr(target=target, value=value):
+                    assignments.append(([target], value))
+                case (
+                    ast.For(target=target, iter=iterable)
+                    | ast.AsyncFor(target=target, iter=iterable)
+                ):
+                    assignments.append(([target], iterable))
+                    tests.append(iterable)
+                case (
+                    ast.If(test=test)
+                    | ast.While(test=test)
+                    | ast.IfExp(test=test)
+                    | ast.Assert(test=test)
+                ):
+                    tests.append(test)
+                case ast.BoolOp() | ast.GeneratorExp():
+                    tests.append(child)
+                case ast.Match(subject=subject, cases=cases):
+                    tests.append(subject)
+                    tests.extend(case.guard for case in cases if case.guard)
+                case ast.comprehension(target=target, iter=iterable, ifs=ifs):
+                    assignments.append(([target], iterable))
+                    tests.append(iterable)
+                    tests.extend(ifs)
+    # Names assigned from a target, in any order (a loop body repeats)
+    changed = True
+    while changed:
+        changed = False
+        for assigned, value in assignments:
+            if _mentions(value, tainted, frames):
+                names: set[str] = set()
+                for target in assigned:
+                    # x[c] = ..., x.a = ...: x itself depends on c now
+                    while isinstance(target, (ast.Subscript, ast.Attribute)):
+                        target = target.value
+                    _collect_target_names(target, names)
+                if not names <= tainted:
+                    tainted |= names
+                    changed = True
+    return not any(_mentions(test, tainted, frames) for test in tests)
 
 
 def _root_name(expr: ast.expr) -> str | None:
@@ -1099,6 +1518,22 @@ def _column_mask(mask: ast.expr, frame: str, columns: set[Label]) -> set[Label] 
     return None
 
 
+def _not(condition: Callable[[], bool]) -> bool:
+    return not condition()
+
+
+def _label_like(value: Result) -> bool:
+    """Whether a definition may be used as labels (a label, list or dict)."""
+    return is_label(value) or isinstance(value, (list, dict, Pending))
+
+
+def _references_any(node: ast.AST, names: set[str]) -> bool:
+    """Check whether any of `names` is used anywhere inside `node`."""
+    return any(
+        isinstance(child, ast.Name) and child.id in names for child in ast.walk(node)
+    )
+
+
 def _references_name(node: ast.AST, name: str) -> bool:
     """Check whether `name` is used anywhere inside `node`."""
     return any(
@@ -1281,6 +1716,17 @@ class Checker(ast.NodeVisitor):
         # global or nonlocal in it (see _module_names)
         self._module: ast.Module | None = None
         self._module_name_sets: tuple[set[str], set[str]] | None = None
+        # The enclosing module and function scopes, innermost last, with
+        # their local names (None for the module: every name)
+        self._scopes: list[tuple[ast.AST, set[str] | None]] = []
+        # How the names of a scope are used, by scope node id (see
+        # _name_uses)
+        self._uses: dict[int, _NameUses] = {}
+        # Names declared global or nonlocal so far (see visit_Global)
+        self._declared: set[str] = set()
+        # The labels of the outermost loop during its quiet passes, if its
+        # reads are checked (see _widen_for_loop)
+        self._widened_labels: LoopLabels | None = None
 
     @classmethod
     def check(cls, code: str | Path | ast.Module) -> Self:
@@ -1402,13 +1848,71 @@ class Checker(ast.NodeVisitor):
     def visit_Module(self, node: ast.Module) -> None:
         """
         Visit a module, whose top-level definitions always run, after finding
-        the attributes the code may give frames.
+        the attributes the code may give frames. Its scope is the outermost
+        (see `_name_uses`).
         """
         self._direct = {id(stmt) for stmt in node.body}
         self._module = node
         self._module_name_sets = None
         self._dynamic_attributes = _dynamic_attributes(node)
+        self._scopes, self._uses = [(node, None)], {}
         self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
+        """
+        A name declared global or nonlocal may be rebound by any call to the
+        function: its value is unknown from now on, in every scope (see
+        `_visit_scope`, `_assign_name`). Before the function is defined, it
+        can't have been called.
+        """
+        self._declared.update(node.names)
+        for name in node.names:
+            self.definitions.pop(name, None)
+
+    visit_Nonlocal = visit_Global
+
+    def _scope_of(self, name: str) -> ast.AST | None:
+        """The innermost enclosing module or function scope `name` is local to."""
+        for node, local_names in reversed(self._scopes):
+            if local_names is None or name in local_names:
+                return node
+        return None
+
+    def _name_uses(self, scope: ast.AST | None) -> _NameUses | None:
+        """
+        How the names of `scope` (see `_scope_of`) are bound and used (see
+        `_scan_names`), or None outside a module.
+
+        A local name of a function can only be used in it, so only the
+        function is scanned. Scans are done when first needed, since they
+        walk the whole scope: only for names holding labels or collections
+        of them, when they are used (see `Pending`).
+        """
+        if scope is None:
+            return None
+        uses = self._uses.get(id(scope))
+        if uses is None:
+            uses = self._uses[id(scope)] = _scan_names(scope)
+        return uses
+
+    def _definition(self, name: str) -> Result:
+        """The definition of `name` (None if it has none), resolved (see `Pending`)."""
+        value = self.definitions.get(name)
+        if isinstance(value, Pending):
+            value = value.resolve()
+        return value
+
+    def _bound_once(self, name: str, scope: ast.AST | None) -> bool:
+        """Whether `name` is bound at most once in `scope` (and isn't global)."""
+        uses = self._name_uses(scope)
+        return (
+            uses is not None and uses.bindings[name] <= 1 and name not in self._declared
+        )
+
+    def _escaped(self, name: str, scope: ast.AST | None) -> bool:
+        """Whether a list held by `name` may change in place; see `_scan_names`."""
+        uses = self._name_uses(scope)
+        return uses is None or name in uses.escaped or name in self._declared
 
     def visit_Name(self, node: ast.Name) -> None:
         """Record bound names; don't descend into the `ctx` child."""
@@ -1459,7 +1963,7 @@ class Checker(ast.NodeVisitor):
         while isinstance(expr, (ast.Attribute, ast.Subscript)):
             expr = expr.value
         if isinstance(expr, ast.Name) and isinstance(
-            self.definitions.get(expr.id), (list, dict)
+            self.definitions.get(expr.id), (list, dict, Pending)
         ):
             del self.definitions[expr.id]
 
@@ -1671,9 +2175,147 @@ class Checker(ast.NodeVisitor):
             if isinstance(child, ast.Name)
         }
         walrus_names = _walrus_targets(node)
-        self._visit_scope(node, local_names | walrus_names, deferred=False)
+        self._visit_scope(
+            node,
+            local_names | walrus_names,
+            deferred=False,
+            loop_labels=self._comprehension_labels(node, local_names),
+        )
         for name in walrus_names:
             self._forget(name)
+
+    def _comprehension_labels(
+        self,
+        node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+        local_names: set[str],
+    ) -> dict[str, LoopLabels]:
+        """
+        The comprehension targets taking known labels, whose reads are checked
+        for each (`[df[c] for c in ["a", "b"]]`).
+
+        Only when every element is computed (not in a generator expression,
+        which may be consumed partly, as in `any(...)`), and conditions and
+        nested iterables don't depend on the targets (see
+        `_reads_every_label`). Comprehensions can't assign columns, so
+        unchecked targets are left unknown.
+        """
+        if isinstance(node, ast.GeneratorExp):
+            return {}
+        labels: dict[str, LoopLabels] = {}
+        for generator in node.generators:
+            if _references_any(generator.iter, local_names):
+                continue
+            loop = self._loop_target(generator.iter, generator.target)
+            if loop is not None:
+                labels[loop[0]] = LoopLabels(tuple(loop[1]), checked=True)
+        if not labels:
+            return {}
+        parts: list[ast.expr] = (
+            [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        )
+        conditions = [
+            expr
+            for generator in node.generators
+            for expr in (*generator.ifs, generator.iter)
+        ]
+        if not _reads_every_label(parts, set(labels), self.dfs) or any(
+            _mentions(expr, set(labels), self.dfs) for expr in conditions
+        ):
+            return {}
+        return labels
+
+    def _element_labels(self, elts: list[ast.expr]) -> list[Label] | None:
+        """The labels of literal (or named) elements, e.g. `["a", B]`."""
+        labels = []
+        for elt in elts:
+            value = get_result(elt, self.definitions)
+            if not is_label(value):
+                return None
+            labels.append(value)
+        return labels
+
+    def _collection_labels(
+        self, expr: ast.expr, *, mapping: bool
+    ) -> list[Label] | None:
+        """
+        The labels held by a literal or named collection of labels (a dict's
+        keys), e.g. `["a", "b"]`, `{"a", "b"}`, `cols`, or a dict only if
+        `mapping`.
+
+        Lists that may change in place have no definition (see
+        `_assign_name`); neither must dicts, whose definitions are kept.
+        """
+        match expr:
+            case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
+                if mapping:
+                    return None
+                return self._element_labels(elts)
+            case ast.Dict(keys=keys):
+                if any(key is None for key in keys):
+                    # {**other}
+                    return None
+                return self._element_labels([key for key in keys if key is not None])
+            case ast.Name(id=name):
+                value = self._definition(name)
+                if isinstance(value, list) and not mapping:
+                    elements = value
+                elif isinstance(value, dict) and not self._escaped(
+                    name, self._scope_of(name)
+                ):
+                    elements = list(value)
+                else:
+                    return None
+                if all(is_label(e) for e in elements):
+                    return elements
+        return None
+
+    def _loop_target(
+        self, iterable: ast.expr, target: ast.expr
+    ) -> tuple[str, list[Label]] | None:
+        """
+        The name a loop binds to each label of a known collection, and the labels.
+
+        `for c in ["a", "b"]`, `for c in cols`, `for c in {"a": 1}` (and
+        `.keys()`), `for c, v in mapping.items()`, `for i, c in
+        enumerate(cols)`.
+        """
+        match iterable, target:
+            case (
+                ast.Call(
+                    func=ast.Attribute(value=source, attr="items"), args=[], keywords=[]
+                ),
+                ast.Tuple(elts=[ast.Name(id=name), _]),
+            ):
+                labels = self._collection_labels(source, mapping=True)
+            case (
+                ast.Call(
+                    func=ast.Attribute(value=source, attr="keys"), args=[], keywords=[]
+                ),
+                ast.Name(id=name),
+            ):
+                labels = self._collection_labels(source, mapping=True)
+            case (
+                ast.Call(func=ast.Name(id="enumerate"), args=[source], keywords=[]),
+                ast.Tuple(elts=[_, ast.Name(id=name)]),
+            ):
+                labels = self._collection_labels(source, mapping=False)
+                if labels is None:
+                    labels = self._collection_labels(source, mapping=True)
+                if labels is not None and (
+                    (uses := self._name_uses(self._scope_of("enumerate"))) is None
+                    or uses.bindings["enumerate"] != 0
+                ):
+                    # Not the builtin
+                    return None
+            case source, ast.Name(id=name):
+                labels = self._collection_labels(source, mapping=False)
+                if labels is None:
+                    labels = self._collection_labels(source, mapping=True)
+            case _:
+                return None
+        if labels is None:
+            return None
+        return name, labels
 
     def _forget(self, name: str) -> None:
         """Make `name` hold an unknown value (no schema, no definition)."""
@@ -1695,6 +2337,7 @@ class Checker(ast.NodeVisitor):
         local_names: set[str],
         *,
         deferred: bool,
+        loop_labels: dict[str, LoopLabels] | None = None,
     ) -> None:
         """
         Visit `node` in a nested scope where `local_names` shadow outer frames.
@@ -1706,6 +2349,11 @@ class Checker(ast.NodeVisitor):
                 so, enclosing frames are visible as quiet copies, and columns
                 the scope may add are merged into them afterwards. Otherwise
                 (lambdas, comprehensions) they are checked as usual.
+                Definitions of enclosing names are only visible in deferred
+                scopes for names bound once: others may be rebound before
+                the code runs.
+            loop_labels: Definitions of comprehension targets taking known
+                labels (see `_visit_comprehension`).
         """
         saved_dfs, saved_definitions, saved_quiet = (
             self.dfs,
@@ -1744,9 +2392,27 @@ class Checker(ast.NodeVisitor):
             self._functions = {
                 k: v for k, v in saved_functions.items() if k not in local_names
             }
+        if deferred:
+            # Checked when used, as it scans the scope (see _name_uses)
+            for k, v in self.definitions.items():
+                if _label_like(v):
+                    scope = self._scope_of(k)
+                    self.definitions[k] = Pending(
+                        v,
+                        ("bound once", k, id(scope)),
+                        partial(self._bound_once, k, scope),
+                    )
+            self._scopes.append((node, local_names))
+        if loop_labels:
+            self.definitions.update(loop_labels)
         try:
             self.generic_visit(node)
         finally:
+            if deferred:
+                self._scopes.pop()
+            # Names declared global or nonlocal inside (see visit_Global)
+            for name in self._declared:
+                saved_definitions.pop(name, None)
             inner_dfs = self.dfs
             self.dfs, self.definitions, self._quiet, self._functions = (
                 saved_dfs,
@@ -2120,6 +2786,14 @@ class Checker(ast.NodeVisitor):
                 if frame is None:
                     return None
                 return self._select(frame, elts, expr, "[[...]]")
+            case ast.Subscript(value=inner, slice=ast.Name() as key) if (
+                names := self._named_list(key)
+            ) is not None:
+                # cols = ["A", "B"]; df[cols]
+                frame = self._eval_frame(inner)
+                if frame is None:
+                    return None
+                return self._select_labels(frame, names, expr, "[[...]]")
             case ast.Subscript(
                 value=ast.Attribute(value=inner, attr="loc"),
                 slice=ast.Tuple(elts=[row_selector, col_selector]),
@@ -2131,6 +2805,17 @@ class Checker(ast.NodeVisitor):
                 match col_selector:
                     case ast.List(elts=elts):
                         return self._select(frame, elts, expr, ".loc[...]")
+                    case ast.Name() if (
+                        names := self._named_list(col_selector)
+                    ) is not None:
+                        return self._select_labels(frame, names, expr, ".loc[...]")
+                    case ast.Name() | ast.JoinedStr() if (
+                        names := self._key_labels(col_selector)
+                    ) is not None:
+                        # df.loc[rows, c]: a Series; see the literal case below
+                        if _selects_rows(row_selector):
+                            self._select_labels(frame, names, expr, ".loc[...]")
+                        return None
                     case ast.Slice(lower=None, upper=None, step=None):
                         return f"{frame[0]}.loc[...]", frame[1]
                     case ast.Constant() if literal_label(col_selector) is not None:
@@ -2344,6 +3029,16 @@ class Checker(ast.NodeVisitor):
         col_names = _constant_labels(elts)
         if col_names is None:
             return None
+        return self._select_labels(frame, col_names, node, suffix)
+
+    def _select_labels(
+        self,
+        frame: tuple[str, set[Label]],
+        col_names: list[Label],
+        node: ast.expr,
+        suffix: str,
+    ) -> tuple[str, set[Label]]:
+        """`_select` with the labels already resolved."""
         label, columns = frame
         if missing := [col for col in col_names if col not in columns]:
             self._report(
@@ -2588,7 +3283,7 @@ class Checker(ast.NodeVisitor):
                 return None in keys or any(self._data_may_name_index(v) for v in values)
             case ast.Name(id=name) if name not in self.dfs:
                 return not (
-                    name in self.definitions and _known_data(self.definitions[name])
+                    name in self.definitions and _known_data(self._definition(name))
                 )
         if _index_free(data):
             return False
@@ -2844,6 +3539,14 @@ class Checker(ast.NodeVisitor):
         if tracker is None:
             return
 
+        if (loop := self._loop_labels_of(key)) is not None:
+            # for c in ["a", "b"]: df[c] = ...: every label is added by some
+            # iteration (or none, if the loop never runs); see _widen_for_loop
+            if loop is not self._widened_labels:
+                for column in loop.labels:
+                    tracker.try_add(column)
+            return
+
         labels = get_result(key, self.definitions)
         if is_label(labels):
             labels = [labels]
@@ -2873,6 +3576,13 @@ class Checker(ast.NodeVisitor):
                 return
         tracker = self.dfs.get(df_name)
         if tracker is None or isinstance(col_selector, ast.Slice):
+            return
+
+        if (loop := self._loop_labels_of(col_selector)) is not None:
+            # Like df[c] = ... (see _apply_dynamic_column_assignment)
+            if loop is not self._widened_labels:
+                for column in loop.labels:
+                    tracker.try_add(column)
             return
 
         labels = get_result(col_selector, self.definitions)
@@ -3177,9 +3887,24 @@ class Checker(ast.NodeVisitor):
                 dfs[name] = base
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-        """Visit a for loop; see `_visit_loop_body`."""
-        # The body may change the items (`for row in rows: row["x"] = 1`)
-        self._forget_mutated(node.iter)
+        """
+        Visit a for loop; see `_visit_loop_body`.
+
+        A target taking each label of a known collection (`for c in ["a",
+        "b"]`, see `_loop_target`) is a `LoopLabels` in the body: `df[c] =
+        ...` adds every label (each is added by some iteration), and reads
+        `df[c]` check every label, unless the body may skip them for some
+        (see `_reads_every_label`). The body is visited once, from the
+        widened state any iteration may start in, so a column added by an
+        earlier iteration (`df[c] = 1; df[c]`) isn't reported, and the state
+        after the loop has every added label. A loop over an empty literal
+        doesn't run: the state after it is the state before.
+        """
+        loop = self._loop_target(node.iter, node.target)
+        # The body may change the items (`for row in rows: row["x"] = 1`),
+        # unless they are labels
+        if loop is None or not isinstance(node.iter, ast.Name):
+            self._forget_mutated(node.iter)
         self.visit(node.iter)
         self.visit(node.target)
         # The target takes each item in turn: whatever it was before, its
@@ -3190,7 +3915,33 @@ class Checker(ast.NodeVisitor):
         _collect_target_names(node.target, targets)
         for name in targets:
             self._forget(name)
-        self._visit_loop_body(node.body)
+        if loop is None:
+            self._visit_loop_body(node.body)
+        else:
+            name, labels = loop
+            checked = _reads_every_label(node.body, {name}, self.dfs)
+            loop_labels = LoopLabels(tuple(labels), checked=checked)
+            self.definitions[name] = loop_labels
+            if labels:
+                self._visit_loop_body(node.body, loop_labels)
+            else:
+                # Never runs: visited like an `if` branch that isn't taken
+                names = self._with_aliases(
+                    {
+                        c.id
+                        for s in node.body
+                        for c in ast.walk(s)
+                        if type(c) is ast.Name
+                    }
+                    | {name}
+                )
+                before = self._save_state(names)
+                self._load_state(names, before)
+                self._visit_loop_body(node.body)
+                self._merge_states(names, before, [before])
+            if isinstance(self.definitions.get(name), LoopLabels):
+                # The last label, or its value before an empty loop
+                del self.definitions[name]
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -3211,7 +3962,9 @@ class Checker(ast.NodeVisitor):
         for stmt in node.orelse:
             self.visit(stmt)
 
-    def _visit_loop_body(self, body: list[ast.stmt]) -> None:
+    def _visit_loop_body(
+        self, body: list[ast.stmt], labels: LoopLabels | None = None
+    ) -> None:
         """
         Visit a loop body, starting from the state any iteration may start in.
 
@@ -3228,9 +3981,11 @@ class Checker(ast.NodeVisitor):
         the column may exist on a later iteration. Only the outermost loop
         does quiet passes, which already cover the loops nested in it, so
         nesting doesn't multiply the cost.
+
+        `labels` are those of the loop's target, if known (see visit_For).
         """
         if self._loop_depth == 0:
-            self._widen_for_loop(body)
+            self._widen_for_loop(body, labels)
         self._loop_depth += 1
         try:
             for stmt in body:
@@ -3238,8 +3993,19 @@ class Checker(ast.NodeVisitor):
         finally:
             self._loop_depth -= 1
 
-    def _widen_for_loop(self, body: list[ast.stmt]) -> None:
-        """Widen the current state with the effects of `body`; see `_visit_loop_body`."""
+    def _widen_for_loop(
+        self, body: list[ast.stmt], labels: LoopLabels | None = None
+    ) -> None:
+        """
+        Widen the current state with the effects of `body`; see `_visit_loop_body`.
+
+        Columns the loop adds with its target's `labels` (`for c in ["a",
+        "b"]: df[c] = df[c] * 2`) aren't part of the widening when every
+        iteration runs the whole body (`labels.checked`): an iteration only
+        adds its own label, so a read of `df[c]` before the assignment fails
+        for a label missing before the loop. Reads of the other labels
+        (`df["a"]`) fail in the first iteration then.
+        """
         nodes = [child for stmt in body for child in ast.walk(stmt)]
         names = {child.id for child in nodes if type(child) is ast.Name}
         if names.isdisjoint(self.dfs):
@@ -3249,6 +4015,8 @@ class Checker(ast.NodeVisitor):
         node_ids = {id(child) for child in nodes}
         current = self._save_state(names)
         self._loop_depth += 1
+        saved_labels = self._widened_labels
+        self._widened_labels = labels if labels is not None and labels.checked else None
         try:
             for _ in range(_LOOP_PASSES):
                 mark = len(self.diagnostics)
@@ -3274,6 +4042,7 @@ class Checker(ast.NodeVisitor):
                     break
         finally:
             self._loop_depth -= 1
+            self._widened_labels = saved_labels
 
     def _branch_exits(self, branch: list[ast.stmt]) -> bool:
         """
@@ -3739,7 +4508,24 @@ class Checker(ast.NodeVisitor):
             self._bind_frame(var_name, value, frame[1])
             return
 
-        # Track simple variable assignments for definition resolution
+        # Track simple variable assignments for definition resolution. A
+        # name declared global or nonlocal may be rebound by any call: its
+        # value is unknown. A list of labels may be changed in place, even
+        # later or through another reference, unless its name only ever
+        # appears in reads (see _scan_names), which is checked when the
+        # value is first used (see Pending). (Tuples are resolved as
+        # TupleValue lists, but can't change. Other lists, like rows of
+        # dicts, are forgotten when changed through their name; see
+        # _forget_mutated.)
+        if var_name in self._declared:
+            definition = Unknown
+        elif type(definition) is list and all(is_label(v) for v in definition):
+            scope = self._scope_of(var_name)
+            definition = Pending(
+                definition,
+                ("escaped", var_name, id(scope)),
+                partial(_not, partial(self._escaped, var_name, scope)),
+            )
         self.definitions[var_name] = definition
         # The value couldn't be evaluated. Rebinding a tracked frame to an
         # unrelated value (df = load(), df = pd.get_dummies(df), df =
@@ -3797,21 +4583,73 @@ class Checker(ast.NodeVisitor):
             self._skip_subscripts.add(id(ref.node))
         self.generic_visit(node)
 
-    def _formatted_label(self, key: ast.expr) -> Label | None:
-        """The label of an f-string key whose parts are known (`f"c_{i}"`)."""
-        if isinstance(key, ast.JoinedStr):
-            label = get_result(key, self.definitions)
-            if is_label(label):
-                return label
+    def _loop_labels_of(self, key: ast.expr) -> LoopLabels | None:
+        """The labels of a loop variable taking known labels (see visit_For)."""
+        if isinstance(key, ast.Name):
+            value = self._definition(key.id)
+            if isinstance(value, LoopLabels):
+                return value
         return None
 
-    def _formatted_ref(self, node: ast.Subscript) -> ColumnRef | None:
-        """A read like `df[f"c_{i}"]`, when the f-string's parts are known."""
+    def _key_labels(self, key: ast.expr) -> list[Label] | None:
+        """
+        The labels a non-literal single-column key stands for.
+
+        That is an f-string whose parts are known (`f"c_{i}"`), a name
+        holding a label (`c = "a"`), or a loop variable taking known labels
+        (`for c in ["a", "b"]`), each of which is read by some iteration,
+        unless the loop may skip the read for some (see `LoopLabels`).
+        """
+        match key:
+            case ast.JoinedStr():
+                value = get_result(key, self.definitions)
+            case ast.Name(id=name):
+                value = self._definition(name)
+            case _:
+                return None
+        if is_label(value):
+            return [value]
+        if isinstance(value, LoopLabels) and value.checked:
+            return list(value.labels)
+        return None
+
+    def _named_list(self, key: ast.expr) -> list[Label] | None:
+        """
+        The labels of a name holding a list of labels (`cols = ["a", "b"]`),
+        used as a key selecting columns (`df[cols]`).
+
+        Not tuples (resolved as `TupleValue`): a tuple is a single key
+        (`df[("a", "b")]` is the column `("a", "b")`). A list that may be
+        changed in place has no definition (see `_assign_name`).
+        """
+        if not isinstance(key, ast.Name):
+            return None
+        value = self._definition(key.id)
+        if type(value) is list and all(is_label(v) for v in value):
+            return value
+        return None
+
+    def _check_key_read(self, node: ast.Subscript) -> None:
+        """Validate `df[key]`, with a key that resolves (see `_key_labels`)."""
         match node:
             case ast.Subscript(value=ast.Name(id=name), slice=key, ctx=ast.Load()):
-                if (label := self._formatted_label(key)) is not None:
-                    return ColumnRef(node=node, df_name=name, col_names=[label])
-        return None
+                pass
+            case _:
+                return
+        tracker = self.dfs.get(name)
+        if tracker is None or (labels := self._key_labels(key)) is None:
+            return
+        for label in labels:
+            if (missing := tracker.try_get(label)) is not None:
+                self._report(
+                    name,
+                    diagnostic.wrong_read(
+                        col_name=missing,
+                        node=node,
+                        df_name=name,
+                        available_cols=list(tracker.columns.keys()),
+                    ),
+                )
 
     def _check_chained_read(self, node: ast.Subscript) -> None:
         """
@@ -3821,9 +4659,10 @@ class Checker(ast.NodeVisitor):
             node: The subscript AST node whose value is a call.
         """
         col_name = literal_label(node.slice)
-        if col_name is None:
-            col_name = self._formatted_label(node.slice)
-        if col_name is None:
+        col_names = [col_name] if col_name is not None else None
+        if col_names is None:
+            col_names = self._key_labels(node.slice)
+        if col_names is None:
             return
 
         frame = self._eval_frame(node.value)
@@ -3835,7 +4674,9 @@ class Checker(ast.NodeVisitor):
             # (df + other)["a"]: quiet if any frame is
             roots = [_root_name(op) for op in operands]
             root = next((r for r in roots if r in self._quiet), roots[0])
-        if col_name not in columns:
+        for col_name in col_names:
+            if col_name in columns:
+                continue
             self._report(
                 root,
                 diagnostic.wrong_read(
@@ -3892,6 +4733,10 @@ class Checker(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load) and (
             isinstance(node.slice, ast.List)
             or (
+                type(node.slice) is ast.Name
+                and self._named_list(node.slice) is not None
+            )
+            or (
                 isinstance(node.slice, ast.Tuple)
                 and isinstance(node.value, ast.Attribute)
                 and node.value.attr == "loc"
@@ -3913,8 +4758,10 @@ class Checker(ast.NodeVisitor):
             self._check_chained_read(node)
             return self.generic_visit(node)
 
-        ref = extract_single_column_ref(node) or self._formatted_ref(node)
+        ref = extract_single_column_ref(node)
         if ref is None:
+            if type(node.slice) in (ast.Name, ast.JoinedStr):
+                self._check_key_read(node)
             return self.generic_visit(node)
 
         if ref.df_name not in self.dfs:

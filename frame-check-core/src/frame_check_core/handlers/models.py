@@ -24,6 +24,82 @@ class ColumnLambda:
     columns: tuple[Label, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class LoopLabels:
+    """The labels a loop variable takes, one per iteration (`for c in ["a", "b"]`).
+
+    It isn't a value: `get_value` resolves the variable to Unknown, so
+    handlers never take every label at once for what is one label per
+    iteration. The checker uses it for column keys (`df[c]`) only.
+
+    `checked` is whether a read with it must succeed for every label: it is
+    False when the loop body may skip or guard the read for some labels
+    (`if c in df: ...`, `break`, `try`, ...).
+    """
+
+    labels: tuple[Label, ...]
+    checked: bool
+
+
+class TupleValue(list):
+    """
+    A tuple, resolved as a list like lists are (handlers take either), but
+    told apart where they differ: `df[("a", "b")]` is a single column.
+    """
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is TupleValue and list.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Pending:
+    """
+    A definition that holds only if a condition, checked on first use, does.
+
+    The checker wraps values whose validity depends on how the name is used
+    in the whole module (e.g. a list that may be changed in place), so the
+    module is only scanned when such a value is actually used. `resolve`
+    gives the value, or Unknown if the condition doesn't hold.
+
+    `key` identifies the condition: pending values are equal if they have
+    the same value and key (e.g. the same list bound to the same name in
+    two branches).
+    """
+
+    __slots__ = ("_condition", "_resolved", "key", "value")
+
+    def __init__(
+        self, value: "Result", key: object, condition: Callable[[], bool]
+    ) -> None:
+        self.value = value
+        self.key = key
+        self._condition = condition
+        self._resolved: Result | None = None
+
+    def resolve(self) -> "Result":
+        if self._resolved is None:
+            value = self.value if self._condition() else Unknown
+            if isinstance(value, Pending):
+                value = value.resolve()
+            self._resolved = value
+        return self._resolved
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, Pending)
+            and self.key == other.key
+            and self.value == other.value
+        )
+
+    __hash__ = None  # type: ignore[assignment]
+
+
 Result = Union[
     str,
     bool,
@@ -32,6 +108,8 @@ Result = Union[
     dict,
     list,
     ColumnLambda,
+    LoopLabels,
+    Pending,
     "PD",
     "PDMethod",
     "DF",
@@ -102,11 +180,16 @@ def get_value(
             for elt in elts:
                 parsed_elt = get_value(elt, definitions, frames)
                 elements.append(parsed_elt)
+            if isinstance(node, ast.Tuple):
+                return TupleValue(elements)
             return elements
 
         case ast.Name(id=name):
             # Look up variable value in definitions
-            return definitions.get(name, Unknown)
+            value = definitions.get(name, Unknown)
+            if isinstance(value, Pending):
+                value = value.resolve()
+            return Unknown if isinstance(value, LoopLabels) else value
 
         case ast.JoinedStr(values=values):
             return _format_fstring(values, definitions)
