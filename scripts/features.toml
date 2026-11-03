@@ -502,3 +502,10 @@ code = """def load(path): return pd.read_csv(path, usecols=['A'])"""
 description = "Calls of functions defined in the module return the frame their body builds, when it doesn't depend on parameters or enclosing state."
 tested = true
 supported = true
+
+[edge_cases.ec_16]
+title = "Labels from constants and loops"
+code = """cols = ['A', 'B']; df[cols]; for c in cols: df[c]"""
+description = "Labels held by named lists or strings, or taken by a loop over a literal collection; lists that may change are unknown."
+tested = true
+supported = true

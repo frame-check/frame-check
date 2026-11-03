@@ -214,6 +214,7 @@ Each component should then have a README.md file with instructions on how to run
 | <a id="EC-13"></a>EC-13 | Column Arguments                       | df.explode('A')                                                                    | Labels passed to explode, duplicated(subset=), value_counts(subset=), to_csv(columns=) or read with df.at[row, 'A'] must be columns.  | ✅          |
 | <a id="EC-14"></a>EC-14 | Attribute-Style Column Access          | df.col.sum()                                                                       | df.col reads column 'col' unless it's a DataFrame attribute; unknown names raise AttributeError.                                      | ✅          |
 | <a id="EC-15"></a>EC-15 | Frames Returned By Local Functions     | def load(path): return pd.read_csv(path, usecols=['A'])                            | Calls of functions defined in the module return the frame their body builds, when it doesn't depend on parameters or enclosing state. | ✅          |
+| <a id="EC-16"></a>EC-16 | Labels From Constants And Loops        | cols = ['A', 'B']; df[cols]; for c in cols: df[c]                                  | Labels held by named lists or strings, or taken by a loop over a literal collection; lists that may change are unknown.               | ✅          |
 
 Note: the full list of supported features can be found [here](https://frame-check.github.io/frame-check/features/).
 
