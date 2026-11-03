@@ -621,11 +621,11 @@ df['total'] = df[0] + df[5]
     )
 
 
-# --- EC-12: Attribute-style column access ---
+# --- EC-14: Attribute-style column access ---
 
 
-@pytest.mark.support(code="#EC-12")
-def test_ec_12_attribute_access():
+@pytest.mark.support(code="#EC-14")
+def test_ec_14_attribute_access():
     """df.a reads column 'a'; df.zz raises AttributeError"""
     code = """
 import pandas as pd

@@ -212,6 +212,7 @@ Each component should then have a README.md file with instructions on how to run
 | <a id="EC-11"></a>EC-11 | Non-String Column Labels               | df = pd.DataFrame({0: [1], 1: [2]})                                                | Integer labels from int keys, positional data or header=None; 0 != '0'.                                                              | ✅          |
 | <a id="EC-12"></a>EC-12 | Shape-Preserving Methods And Operators | d = df.shift(); d = df * 2; d = df.rolling(3).mean()                               | Element-wise, cumulative and window results keep the columns (corr/describe/agg a subset).                                           | ✅          |
 | <a id="EC-13"></a>EC-13 | Column Arguments                       | df.explode('A')                                                                    | Labels passed to explode, duplicated(subset=), value_counts(subset=), to_csv(columns=) or read with df.at[row, 'A'] must be columns. | ✅          |
+| <a id="EC-14"></a>EC-14 | Attribute-Style Column Access          | df.col.sum()                                                                       | df.col reads column 'col' unless it's a DataFrame attribute; unknown names raise AttributeError.                                     | ✅          |
 
 Note: the full list of supported features can be found [here](https://frame-check.github.io/frame-check/features/).
 
