@@ -144,3 +144,63 @@ def test_attribute_access_with_other_features_flagged(body: str):
 )
 def test_attribute_access_with_other_features_silent(body: str):
     assert missing(check(body)) == []
+
+
+# --- functions defined in the module x set_index / groupby / attributes ---
+
+_MK_INDEXED = (
+    'def mk():\n    return pd.DataFrame({"a": [1], "b": [2]}).set_index("a")\n'
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The index names of the returned frame are kept
+        _MK_INDEXED + 'mk().reset_index()["zz"]',
+        _MK_INDEXED + 'x = mk()\nx.reset_index()["zz"]',
+        _MK_INDEXED + 'x = mk()\nx["a"]',
+        _MK_INDEXED + "mk().a",
+        (
+            "def mk():\n"
+            '    d = pd.DataFrame({"a": [1], "b": [2]})\n'
+            '    d = d.set_index("a")\n'
+            "    return d\n"
+            'mk().reset_index()["zz"]'
+        ),
+        (
+            "def mk():\n"
+            '    return pd.DataFrame({"a": [1], "k": [2]})\n'
+            'mk().groupby("k").sum().reset_index()["zz"]'
+        ),
+        'def mk():\n    return pd.DataFrame({"a": [1], "k": [2]})\nmk().zz',
+        'def mk():\n    return pd.DataFrame({"a": [1]}).shift()\nmk()["zz"]',
+        'def mk():\n    return pd.read_csv("f", names=["p"])\nmk().explode("zz")',
+        'def mk():\n    return pd.DataFrame({"a": [1]})\nmk().at[0, "zz"]',
+    ],
+)
+def test_function_returns_with_other_features_flagged(body: str):
+    assert len(check(body).diagnostics) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _MK_INDEXED + 'mk().reset_index()["a"]',
+        _MK_INDEXED + 'x = mk()\nx.reset_index()["a"]',
+        _MK_INDEXED + 'mk().groupby("a").sum().reset_index()["a"]',
+        # Returns with different index names: unknown
+        (
+            "def mk(c):\n"
+            "    if c:\n"
+            '        return pd.DataFrame({"a": [1], "b": [2]}).set_index("a")\n'
+            '    return pd.DataFrame({"a": [1], "b": [2]}).set_index("b")\n'
+            'x = mk(1).reset_index()\nx["a"]\nx["b"]'
+        ),
+        'def mk():\n    return pd.read_parquet("x")\nmk().reset_index()["zz"]',
+        'def mk():\n    return pd.DataFrame({"a": [1]})\nmk().reset_index()["index"]',
+        'def mk():\n    return df.groupby("k").sum()\nmk().reset_index()["k"]',
+    ],
+)
+def test_function_returns_with_other_features_silent(body: str):
+    assert missing(check(body)) == []

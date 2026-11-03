@@ -255,6 +255,8 @@ class _Returned:
     columns: frozenset[Label]
     named_index: bool
     named_columns: bool
+    # The names of its index levels, if known exactly (see `_known_index`)
+    index: tuple[Label | None, ...] | None = None
 
 
 def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -334,10 +336,12 @@ def _merge_returns(returns: list[_Returned | None]) -> _Returned | None:
     if not returns or None in returns:
         return None
     known = [r for r in returns if r is not None]
+    indexes = {r.index for r in known}
     return _Returned(
         frozenset().union(*(r.columns for r in known)),
         any(r.named_index for r in known),
         any(r.named_columns for r in known),
+        indexes.pop() if len(indexes) == 1 else None,
     )
 
 
@@ -1432,12 +1436,14 @@ class Checker(ast.NodeVisitor):
                     frozenset(tracker.columns),
                     value.id in self._named_index,
                     value.id in self._named_columns,
+                    self._known_index(value),
                 )
         elif value is not None and (frame := self._eval_frame(value)) is not None:
             returned = _Returned(
                 frozenset(frame[1]),
                 self._index_may_be_named(value),
                 self._columns_may_be_named(value),
+                self._known_index(value),
             )
         self._returns.append(returned)
 
@@ -2404,6 +2410,9 @@ class Checker(ast.NodeVisitor):
                 return UNNAMED_INDEX
             case ast.NamedExpr(value=value):
                 return self._known_index(value)
+            case ast.Call(func=ast.Name(id=name)) if name in self._functions:
+                # mk(...), a function defined in the module
+                return self._functions[name].index
             case ast.Call(keywords=keywords) if any(kw.arg is None for kw in keywords):
                 # **kwargs may hold anything
                 return None
