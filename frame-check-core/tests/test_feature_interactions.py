@@ -52,3 +52,53 @@ def test_shape_preserving_with_column_arguments_flagged(body: str):
 )
 def test_shape_preserving_with_column_arguments_silent(body: str):
     assert missing(check(body)) == []
+
+
+# --- groupby aggregations x set_index / reset_index / shape-preserving ---
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # "a" went into the index, so it's neither aggregated nor restored
+        'd = df.set_index("a")\nd.groupby("k").sum().reset_index()["a"]',
+        'd = df.set_index("a")\nd.groupby("k").agg(t=("a", "sum"))',
+        # set_index replaces the group keys index
+        'g = df.groupby("k").sum()\ng.set_index("a").reset_index()["k"]',
+        'g = df.groupby("k").sum()\ng.at["x", "k"]',
+        'g = df.groupby("k").sum()\ng.explode("k")',
+        'g = df.groupby("k").cumsum()\ng["k"]',
+        (
+            'g = df.groupby("k", as_index=False).sum().set_index("k")\n'
+            'g.reset_index()["zz"]'
+        ),
+    ],
+)
+def test_groupby_with_index_tracking_flagged(body: str):
+    assert len(check(body).diagnostics) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Grouping by an index level
+        'd = df.set_index("a")\nr = d.groupby("a").sum().reset_index()\nr["a"]',
+        'd = df.set_index("a")\nd.groupby("a")[["b"]].sum().reset_index()["a"]',
+        (
+            'd = df.set_index("a")\nd.groupby(["a", "k"]).agg(t=("b", "sum"))'
+            '.reset_index()["a"]'
+        ),
+        'd = df.set_index("a")\nd.groupby("k").sum().reset_index()["k"]',
+        # Shape-preserving steps keep the group keys index
+        'g = df.groupby("k").sum().shift()\ng.reset_index()["k"]',
+        'g = df.groupby("k").sum() * 2\ng.reset_index()["k"]',
+        'g = df.groupby("k")[["a"]].rolling(2).mean()\ng.reset_index()["k"]',
+        (
+            'g = df.groupby("k", as_index=False).sum().set_index("k")\n'
+            'g.reset_index()["k"]'
+        ),
+        'g = df.groupby(["k", "a"]).sum()\ng.reset_index(level="k")["k"]',
+    ],
+)
+def test_groupby_with_index_tracking_silent(body: str):
+    assert missing(check(body)) == []
