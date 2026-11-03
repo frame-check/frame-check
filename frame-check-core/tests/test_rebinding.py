@@ -27,7 +27,7 @@ def messages(fc: Checker) -> list[str]:
         "df.dropna().pipe(f)",
         "df.foo()",
         "df.groupby('a').agg(A=('b', 'sum'))",
-        "df.agg(['sum'])",
+        "df.agg([f])",
         "df.transform(f)",
         "df - df.mean(axis=1)",
         # Not derived through column-preserving steps
@@ -57,6 +57,7 @@ def test_unknown_result_stops_tracking(value: str):
         "df > 0",
         "-df",
         "df.dropna() if x else df",
+        "df.agg(['sum'])",
     ],
 )
 def test_column_subset_keeps_tracking(value: str):

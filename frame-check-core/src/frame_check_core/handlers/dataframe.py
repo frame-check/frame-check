@@ -173,24 +173,179 @@ def df_pop(
     return columns, None, None
 
 
-# Methods that return a frame with exactly the same columns (row selection,
-# reordering, value transforms).
-@DF.register("abs")
-@DF.register("bfill")
-@DF.register("clip")
-@DF.register("copy")
-@DF.register("ffill")
-@DF.register("fillna")
-@DF.register("head")
-@DF.register("replace")
-@DF.register("round")
-@DF.register("sample")
-@DF.register("sort_index")
-@DF.register("tail")
+# Methods that return a frame with exactly the same columns, and take no
+# column labels: row selection and reordering, value transforms (element-wise,
+# or along the rows or columns, as in cumsum(axis=1)). Those with inplace=True
+# return None.
+_SAME_COLUMNS_METHODS = frozenset(
+    {
+        # Rows
+        "copy",
+        "head",
+        "tail",
+        "sample",
+        "sort_index",
+        # Values
+        "abs",
+        "round",
+        "clip",
+        "fillna",
+        "ffill",
+        "bfill",
+        "replace",
+        "interpolate",
+        "where",
+        "mask",
+        "map",
+        "applymap",  # removed in pandas 3
+        "convert_dtypes",
+        "infer_objects",
+        "isna",
+        "isnull",
+        "notna",
+        "notnull",
+        "diff",
+        "pct_change",
+        "cumsum",
+        "cumprod",
+        "cummax",
+        "cummin",
+        "rank",
+    }
+)
+
+
 def df_same_columns(
     columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     return _same_columns(columns, args, keywords)
+
+
+for _method in _SAME_COLUMNS_METHODS:
+    DF.register(_method)(df_same_columns)
+
+
+@DF.register("shift")
+def df_shift(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A list of periods gives one column per label and period ("a_1", "a_2")
+    periods = idx_or_key(args, keywords, idx=0, key="periods")
+    if periods is not Unknown and type(periods) is not int:
+        return columns, None, None
+    if periods is Unknown and (args or "periods" in keywords or UNPACKED in keywords):
+        return columns, None, None
+    return columns, columns, None
+
+
+# Flexible arithmetic and comparison methods: df.add(other), df.lt(other)
+_BINARY_METHODS = frozenset(
+    {
+        *("add", "sub", "mul", "div", "truediv", "floordiv", "mod", "pow"),
+        *("radd", "rsub", "rmul", "rdiv", "rtruediv", "rfloordiv", "rmod", "rpow"),
+        *("eq", "ne", "lt", "le", "gt", "ge"),
+    }
+)
+
+
+def binary_op_columns(columns: set[Label], other: Result) -> set[Label] | None:
+    """
+    The columns of an element-wise operation between a frame and `other`.
+
+    A scalar keeps the columns; another frame aligns on the union of both
+    frames' columns. Anything else (a Series, aligned on the columns, a
+    dict, an unknown value) gives unknown columns.
+    """
+    match other:
+        case DF():
+            return columns | other.columns
+        case bool() | int() | float() | str():
+            return set(columns)
+    return None
+
+
+def df_binary_op(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    if UNPACKED in keywords or keywords.get("level") is not None:
+        # Broadcasting across a level of MultiIndex columns
+        return columns, None, None
+    other = idx_or_key(args, keywords, idx=0, key="other")
+    return columns, binary_op_columns(columns, other), None
+
+
+for _method in _BINARY_METHODS:
+    DF.register(_method)(df_binary_op)
+
+
+# Summaries keeping a subset of the columns: the numeric ones (corr, cov,
+# describe by default), or those a reduction supports. The dtypes aren't
+# tracked, so the result keeps the receiver's columns, a superset of the
+# real ones.
+@DF.register("corr")
+@DF.register("cov")
+@DF.register("describe")
+def df_column_summary(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return columns, columns, None
+
+
+# Aggregations by name reducing a column to a scalar, as in df.agg(["sum",
+# "mean"]). Others, like "cumsum" or a function, may return a Series per
+# column, giving MultiIndex columns.
+_REDUCTION_NAMES = frozenset(
+    {
+        *("sum", "mean", "median", "min", "max", "std", "var", "sem"),
+        *("skew", "kurt", "count", "nunique", "prod", "any", "all"),
+        *("first", "last", "size"),
+    }
+)
+
+
+def _reductions(funcs: Result) -> bool:
+    """Whether `funcs` is a reduction name or a list of reduction names."""
+    if isinstance(funcs, list):
+        return all(isinstance(f, str) and f in _REDUCTION_NAMES for f in funcs)
+    return isinstance(funcs, str) and funcs in _REDUCTION_NAMES
+
+
+@DF.register("agg")
+@DF.register("aggregate")
+def df_agg(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """
+    Handle df.agg(func, axis=0).
+
+    A list of reductions gives a frame with a subset of the columns (those
+    supporting them). With a dict, the keys must be columns (KeyError), and
+    the result is a frame of those columns if some value is a list, a
+    Series otherwise.
+    """
+    if UNPACKED in keywords or args[1:]:
+        return columns, None, None
+    axis = keywords.get("axis", 0)
+    if axis not in (0, "index", "rows"):
+        return columns, None, None
+    func = idx_or_key(args, keywords, idx=0, key="func")
+    if isinstance(func, list):
+        return columns, (columns if _reductions(func) else None), None
+    if not isinstance(func, dict):
+        return columns, None, None
+
+    error = None
+    labels = [key for key in func if is_label(key)]
+    if missing := [label for label in labels if label not in columns]:
+        error = IllegalAccess(missing=sorted_labels(missing))
+    known = len(labels) == len(func)
+    if (
+        known
+        and all(_reductions(value) for value in func.values())
+        and any(isinstance(value, list) for value in func.values())
+    ):
+        return columns, set(labels), error
+    return columns, None, error
 
 
 def _same_columns(

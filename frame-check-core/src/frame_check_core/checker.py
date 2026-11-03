@@ -272,7 +272,12 @@ _COMBINING_METHODS = frozenset({"merge", "join"})
 
 # Methods that may give a frame a named index
 _INDEX_CHANGING_METHODS = frozenset(
-    {"set_index", "rename_axis", "set_axis", "pivot", "pivot_table", "stack", "unstack"}
+    {
+        *("set_index", "rename_axis", "set_axis", "pivot", "pivot_table"),
+        *("stack", "unstack"),
+        # Indexed by the columns, named like the columns axis
+        *("corr", "cov"),
+    }
 )
 
 
@@ -544,8 +549,82 @@ _COLUMN_SUBSET_METHODS = frozenset(
         "drop",
         "filter",
         "select_dtypes",
+        "corr",
+        "cov",
+        "describe",
     }
 )
+
+# Window objects (df.rolling(3)) and their aggregations keeping the
+# columns that support them (the numeric ones, or all for count)
+_WINDOW_METHODS = frozenset({"rolling", "expanding", "ewm"})
+_WINDOW_AGGREGATIONS = frozenset(
+    {
+        *("mean", "sum", "min", "max", "median", "std", "var", "sem"),
+        *("skew", "kurt", "count", "rank", "first", "last", "nunique"),
+        *("quantile", "apply"),
+    }
+)
+
+
+def _window_aggregation(expr: ast.expr) -> tuple[ast.expr, str] | None:
+    """
+    The frame and window method of `<frame>.rolling(...).mean(...)` and the
+    like, if `expr` is one.
+    """
+    match expr:
+        case ast.Call(
+            func=ast.Attribute(
+                value=ast.Call(
+                    func=ast.Attribute(value=frame, attr=window), keywords=window_kws
+                ),
+                attr=aggregation,
+            ),
+            keywords=keywords,
+        ) if (
+            window in _WINDOW_METHODS
+            and aggregation in _WINDOW_AGGREGATIONS
+            and all(kw.arg is not None for kw in [*window_kws, *keywords])
+        ):
+            return frame, window
+    return None
+
+
+def _scalar(expr: ast.expr) -> bool:
+    """Whether `expr` is a scalar literal (`2`, `-1.5`, `"x"`, `True`)."""
+    match expr:
+        case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=operand):
+            return isinstance(operand, ast.Constant) and type(operand.value) in (
+                int,
+                float,
+            )
+        case ast.Constant(value=value):
+            return type(value) in (bool, int, float, str)
+    return False
+
+
+def _operands(expr: ast.expr) -> list[ast.expr] | None:
+    """
+    The operands of an element-wise operation on frames (`df * 2`, `-df`,
+    `df > 0`), or None if `expr` isn't one.
+
+    Matrix products, string formatting (`"%s" % df`), identity and
+    membership tests (`df is x`, `"a" in df`) and chained comparisons
+    (`0 < df < 1`, which raises) are not element-wise.
+    """
+    match expr:
+        case ast.UnaryOp(operand=operand) if not isinstance(expr.op, ast.Not):
+            return [operand]
+        case ast.BinOp(left=ast.Constant(value=str()), op=ast.Mod()):
+            return None
+        case ast.BinOp(left=left, right=right) if not isinstance(expr.op, ast.MatMult):
+            return [left, right]
+        case ast.Compare(left=left, ops=[op], comparators=[right]) if isinstance(
+            op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+        ):
+            return [left, right]
+    return None
+
 
 # Reductions: a Series indexed by the columns, unless along `axis=1`
 _REDUCTIONS = frozenset(
@@ -1489,6 +1568,15 @@ class Checker(ast.NodeVisitor):
                 if columns is None:
                     return None
                 return f"{label}(...)", columns
+            case ast.Call(func=ast.Attribute(attr=method_name)) if (
+                window := _window_aggregation(expr)
+            ) is not None:
+                # df.rolling(3).mean(): non-numeric columns raise, or are
+                # dropped (numeric_only=True), so the columns are a superset
+                frame = self._eval_frame(window[0])
+                if frame is None:
+                    return None
+                return f"{frame[0]}.{window[1]}(...).{method_name}(...)", frame[1]
             case ast.Call(func=ast.Attribute(value=inner, attr=method_name)):
                 frame = self._eval_frame(inner)
                 if frame is None:
@@ -1552,8 +1640,36 @@ class Checker(ast.NodeVisitor):
                     if kept is not None:
                         return f"{frame[0]}.loc[...]", kept
                 return None
+            case _ if (operands := _operands(expr)) is not None:
+                return self._eval_operation(expr, operands)
             case _:
                 return None
+
+    def _eval_operation(
+        self, expr: ast.expr, operands: list[ast.expr]
+    ) -> tuple[str, set[Label]] | None:
+        """
+        Evaluate an element-wise operation on frames and scalars (`df * 2`,
+        `df + other`, `~mask`, `df > 0`).
+
+        Scalars keep the columns, and frames align on the union of their
+        columns. Any other operand (a Series aligning on the columns, an
+        unknown value) gives unknown columns.
+        """
+        columns: set[Label] = set()
+        frames = 0
+        for operand in operands:
+            if _scalar(operand):
+                continue
+            frame = self._eval_frame(operand)
+            if frame is None:
+                return None
+            frames += 1
+            columns |= frame[1]
+        if not frames:
+            return None
+        label = ast.unparse(expr)
+        return (label if len(label) <= 40 else "(...)"), columns
 
     def _select(
         self,
@@ -1652,6 +1768,9 @@ class Checker(ast.NodeVisitor):
                     expr = inner
                 case ast.Name(id=name):
                     return name in self._named_index
+                case _ if (operands := _operands(expr)) is not None:
+                    # Aligned on the union of the frames' indexes
+                    return any(self._index_may_be_named(op) for op in operands)
                 case _:
                     return False
 
@@ -1795,6 +1914,8 @@ class Checker(ast.NodeVisitor):
                     expr = inner
                 case ast.Name(id=name):
                     return name in self._named_columns
+                case _ if (operands := _operands(expr)) is not None:
+                    return any(self._columns_may_be_named(op) for op in operands)
                 case _:
                     return False
 
@@ -2822,11 +2943,13 @@ class Checker(ast.NodeVisitor):
         if self._try_dataframe_method(value, target=var_name):
             return
 
-        # Column subsets: df2 = df[["A", "B"]], row selections: df[mask]
+        # Column subsets: df2 = df[["A", "B"]], row selections: df[mask],
+        # operations: df2 = df * 2, windows: df2 = df.rolling(3).mean()
         if (
             isinstance(value, ast.Subscript)
-            and (frame := self._eval_frame(value)) is not None
-        ):
+            or _operands(value) is not None
+            or _window_aggregation(value) is not None
+        ) and (frame := self._eval_frame(value)) is not None:
             self._bind_frame(var_name, value, frame[1])
             return
 
@@ -2920,9 +3043,14 @@ class Checker(ast.NodeVisitor):
         if frame is None:
             return
         label, columns = frame
+        root = _root_name(node.value)
+        if root is None and (operands := _operands(node.value)) is not None:
+            # (df + other)["a"]: quiet if any frame is
+            roots = [_root_name(op) for op in operands]
+            root = next((r for r in roots if r in self._quiet), roots[0])
         if col_name not in columns:
             self._report(
-                _root_name(node.value),
+                root,
                 diagnostic.wrong_read(
                     col_name=col_name,
                     node=node,
@@ -2974,8 +3102,10 @@ class Checker(ast.NodeVisitor):
         # a copy)
         if isinstance(node.value, (ast.Call, ast.NamedExpr)) or (
             isinstance(node.ctx, ast.Load)
-            and isinstance(node.value, ast.Subscript)
-            and _row_mask(node.value.slice)
+            and (
+                (isinstance(node.value, ast.Subscript) and _row_mask(node.value.slice))
+                or _operands(node.value) is not None
+            )
         ):
             self._check_chained_read(node)
             return self.generic_visit(node)

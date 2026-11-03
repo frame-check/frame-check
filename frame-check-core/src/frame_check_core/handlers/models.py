@@ -87,6 +87,13 @@ def get_value(
         case ast.Constant(value=float(result)):
             return result
 
+        # Signed numbers: df.shift(-1)
+        case ast.UnaryOp(
+            op=ast.USub() | ast.UAdd() as op,
+            operand=ast.Constant(value=int() | float() as number),
+        ) if not isinstance(number, bool):
+            return -number if isinstance(op, ast.USub) else number
+
         case ast.List(elts=elts) | ast.Tuple(elts=elts):
             if any(isinstance(elt, ast.Starred) for elt in elts):
                 # [*names, "A"]: the elements can't be known
@@ -110,9 +117,10 @@ def get_value(
                 if key_node is None:
                     continue
                 key = get_value(key_node, definitions, frames)
-                if isinstance(key, (list, dict)):
+                if isinstance(key, (list, dict)) or isinstance(key_node, ast.UnaryOp):
                     # e.g. a tuple key ("A", "x"): unhashable as resolved, and
-                    # not a plain column label anyway
+                    # not a plain column label anyway. Negative keys aren't
+                    # supported labels (reads like df[-1] aren't checked).
                     key = Unknown
                 value = get_value(value_node, definitions, frames)
                 result_dict[key] = value
