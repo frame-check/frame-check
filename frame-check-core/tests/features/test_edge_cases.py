@@ -644,3 +644,39 @@ df.zz
     df["c"] = df.a + df.b
     with pytest.raises(AttributeError):
         _ = df.zz
+
+
+# --- EC-15: Frames returned by local functions ---
+
+
+@pytest.mark.support(code="#EC-15")
+def test_ec_15_function_return():
+    """A function defined in the module returning a frame it builds"""
+    code = """
+import pandas as pd
+def load(path):
+    df = pd.read_csv(path, usecols=['A', 'B'])
+    return df.assign(C=df['A'] + df['B'])
+df = load('file.csv')
+df['C']
+df['D']
+"""
+    fc = Checker.check(code)
+    assert set(fc.dfs["df"].columns) == {"A", "B", "C"}
+    assert len(fc.diagnostics) == 1
+    assert fc.diagnostics[0].message.startswith("Column 'D' does not exist")
+
+
+@pytest.mark.support(code="#EC-15")
+def test_ec_15_function_return_from_parameter():
+    """A result built from a parameter is unknown, whatever the argument"""
+    code = """
+import pandas as pd
+def clean(df):
+    return df.dropna()
+df = clean(pd.DataFrame({'A': [1]}))
+df['D']
+"""
+    fc = Checker.check(code)
+    assert "df" not in fc.dfs
+    assert fc.diagnostics == []

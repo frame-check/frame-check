@@ -30,7 +30,8 @@ Example:
 
 import ast
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
@@ -245,6 +246,99 @@ def _collect_target_names(target: ast.expr, names: set[str]) -> None:
                 _collect_target_names(elt, names)
         case ast.Starred(value=value):
             _collect_target_names(value, names)
+
+
+@dataclass(frozen=True, slots=True)
+class _Returned:
+    """The frame a locally defined function returns (see `Checker.visit_FunctionDef`)."""
+
+    columns: frozenset[Label]
+    named_index: bool
+    named_columns: bool
+
+
+def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """The nodes of a function body, not descending into nested scopes."""
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _always_exits(stmts: list[ast.stmt]) -> bool:
+    """
+    Whether running `stmts` certainly ends in a `return` or a `raise`.
+
+    That is, a function body ending with them never falls off its end
+    (returning None). `with` blocks aren't followed: their context manager
+    may suppress an exception (`contextlib.suppress`) and fall through.
+    """
+    if not stmts:
+        return False
+    match stmts[-1]:
+        case ast.Return() | ast.Raise():
+            return True
+        case ast.If(body=body, orelse=orelse):
+            return _always_exits(body) and _always_exits(orelse)
+        case ast.Try(body=body, handlers=handlers):
+            return _always_exits(body) and all(_always_exits(h.body) for h in handlers)
+    return False
+
+
+def _binding_counts(tree: ast.AST) -> tuple[dict[str, int], set[str]]:
+    """
+    How many times each name is bound (or declared global or nonlocal)
+    anywhere in `tree`, and the names declared global or nonlocal.
+    """
+    counts: dict[str, int] = {}
+    declared: set[str] = set()
+    for node in ast.walk(tree):
+        names: list[str] = []
+        match node:
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names = [name]
+            case ast.ClassDef(name=name):
+                names = [name]
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+                names = [name]
+            case ast.arg(arg=name):
+                names = [name]
+            case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+                names = [a.asname or a.name.partition(".")[0] for a in aliases]
+            case ast.Global(names=global_names) | ast.Nonlocal(names=global_names):
+                names = list(global_names)
+                declared.update(global_names)
+            case ast.ExceptHandler(name=str() as name):
+                names = [name]
+            case ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
+                names = [name]
+            case ast.MatchMapping(rest=str() as name):
+                names = [name]
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+    return counts, declared
+
+
+def _merge_returns(returns: list[_Returned | None]) -> _Returned | None:
+    """
+    The frame a function returns, from the frames of its `return`s.
+
+    Like the branches of an `if` (see `Checker._merge_states`), the frame
+    has the union of the columns, and its axes may be named if they may be
+    in any. Any unknown value makes the result unknown.
+    """
+    if not returns or None in returns:
+        return None
+    known = [r for r in returns if r is not None]
+    return _Returned(
+        frozenset().union(*(r.columns for r in known)),
+        any(r.named_index for r in known),
+        any(r.named_columns for r in known),
+    )
 
 
 def _constant_labels(elts: list[ast.expr]) -> list[Label] | None:
@@ -1168,6 +1262,21 @@ class Checker(ast.NodeVisitor):
         self._try_states: list[tuple[set[str], list[_State]]] = []
         # Targets of the walrus operators visited so far, in order
         self._walrus_bound: list[str] = []
+        # Functions defined in this module whose returned frame is known, by
+        # the name they are bound to in the current scope (see
+        # _visit_function)
+        self._functions: dict[str, _Returned] = {}
+        # The frames returned so far by the function being visited (None
+        # for an unknown value), or None outside a function whose result
+        # is inferred
+        self._returns: list[_Returned | None] | None = None
+        # Ids of the statements directly in the current module or function
+        # body (not in a nested block), whose definitions always run
+        self._direct: set[int] = set()
+        # The module visited, and the names bound once in it and declared
+        # global or nonlocal in it (see _module_names)
+        self._module: ast.Module | None = None
+        self._module_name_sets: tuple[set[str], set[str]] | None = None
 
     @classmethod
     def check(cls, code: str | Path | ast.Module) -> Self:
@@ -1286,10 +1395,51 @@ class Checker(ast.NodeVisitor):
     # constant.
     visit_Constant = _skip_leaf
 
+    def visit_Module(self, node: ast.Module) -> None:
+        """
+        Visit a module, whose top-level definitions always run, after finding
+        the attributes the code may give frames.
+        """
+        self._direct = {id(stmt) for stmt in node.body}
+        self._module = node
+        self._module_name_sets = None
+        self._dynamic_attributes = _dynamic_attributes(node)
+        self.generic_visit(node)
+
     def visit_Name(self, node: ast.Name) -> None:
         """Record bound names; don't descend into the `ctx` child."""
         if type(node.ctx) is ast.Store:
             self._bound.add(node.id)
+            self._functions.pop(node.id, None)
+        elif type(node.ctx) is ast.Del:
+            self._functions.pop(node.id, None)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """A class rebinds its name; its methods aren't inferred."""
+        self._functions.pop(node.name, None)
+        self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        """Record the frame returned, for the function's result."""
+        self.generic_visit(node)
+        if self._returns is None:
+            return
+        value = node.value
+        returned = None
+        if isinstance(value, ast.Name):
+            if (tracker := self.dfs.get(value.id)) is not None:
+                returned = _Returned(
+                    frozenset(tracker.columns),
+                    value.id in self._named_index,
+                    value.id in self._named_columns,
+                )
+        elif value is not None and (frame := self._eval_frame(value)) is not None:
+            returned = _Returned(
+                frozenset(frame[1]),
+                self._index_may_be_named(value),
+                self._columns_may_be_named(value),
+            )
+        self._returns.append(returned)
 
     def _forget_mutated(self, expr: ast.expr) -> None:
         """
@@ -1306,11 +1456,6 @@ class Checker(ast.NodeVisitor):
             self.definitions.get(expr.id), (list, dict)
         ):
             del self.definitions[expr.id]
-
-    def visit_Module(self, node: ast.Module) -> None:
-        """Find the attributes the code may give frames, then visit the module."""
-        self._dynamic_attributes = _dynamic_attributes(node)
-        self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         """
@@ -1390,9 +1535,108 @@ class Checker(ast.NodeVisitor):
             node: The function definition AST node.
         """
         self._bound.add(node.name)
-        self._visit_scope(node, _function_locals(node), deferred=True)
+        inferable = self._may_infer_return(node)
+        local_names = _function_locals(node)
+        # The enclosing frames, before the merge of the body's changes into
+        # them may untrack some (see _visit_scope)
+        outer_frames = set(self.dfs)
+        saved_returns, saved_direct = self._returns, self._direct
+        self._returns = [] if inferable else None
+        self._direct = {id(stmt) for stmt in node.body}
+        try:
+            self._visit_scope(node, local_names, deferred=True)
+            returns = self._returns
+        finally:
+            self._returns, self._direct = saved_returns, saved_direct
+
+        result = None if returns is None else _merge_returns(returns)
+        if (
+            result is not None
+            and isinstance(node, ast.FunctionDef)
+            and node.name not in self._module_names()[1]
+            and self._independent_body(node, local_names, outer_frames)
+        ):
+            self._functions[node.name] = result
+        else:
+            self._functions.pop(node.name, None)
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _may_infer_return(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        """
+        Whether the frame a function returns may be inferred from its body.
+
+        Calls of a function defined in the module, `d = mk()`, get the frame
+        it returns, when that is known whatever the call. The body is
+        analysed once, at the definition, with the parameters unknown, so a
+        result built from them (`return df.assign(x=1)` for a parameter
+        `df`) is unknown, whatever the arguments of a call.
+
+        Only plain functions defined unconditionally, directly in a module
+        or function body, qualify: not decorated (the decorator may replace
+        the function), async, methods, nor conditional definitions (`if c:
+        def mk(): ...`). Their body must always end in a `return` or
+        `raise`. Recursive calls are unknown, since the function isn't
+        known yet while its body is analysed. See also `_independent_body`,
+        checked after the body is visited (a cheap check first rules out
+        most functions: those returning an unknown value).
+        """
+        return (
+            isinstance(node, ast.FunctionDef)
+            and not node.decorator_list
+            and id(node) in self._direct
+            and _always_exits(node.body)
+        )
+
+    def _independent_body(
+        self, node: ast.FunctionDef, local_names: set[str], outer_frames: set[str]
+    ) -> bool:
+        """
+        Whether a function's result can't depend on when it is called.
+
+        Not a generator, without `global`/`nonlocal` declarations, and
+        without `finally` blocks, which may change a frame after it is
+        returned.
+
+        The body runs when the function is called, not when it is defined,
+        and the checker doesn't re-analyse it at each call. So a result
+        must not depend on anything of the enclosing scope that may change
+        in between: frames (`return base.copy()` or a frame merged with
+        one: `base` may gain or lose columns before the call), and values
+        known at the definition (`COLS = ["a"]` may be extended before the
+        call). The body must not even mention them, so results are built
+        only from literals, readers and constructors in the body, and other
+        such functions (see `_visit_scope`).
+        """
+        for child in _scope_nodes(node.body):
+            if isinstance(
+                child, (ast.Yield, ast.YieldFrom, ast.Await, ast.Global, ast.Nonlocal)
+            ) or (isinstance(child, (ast.Try, ast.TryStar)) and child.finalbody):
+                return False
+        return not any(
+            isinstance(child, ast.Name)
+            and child.id not in local_names
+            and (child.id in outer_frames or self.definitions.get(child.id) is not None)
+            for stmt in node.body
+            for child in ast.walk(stmt)
+        )
+
+    def _module_names(self) -> tuple[set[str], set[str]]:
+        """
+        The names bound exactly once in the module, and those declared
+        `global` or `nonlocal` anywhere in it.
+
+        Computed on first use, as only modules with inferred functions
+        need them.
+        """
+        if self._module_name_sets is None:
+            counts: dict[str, int] = {}
+            declared: set[str] = set()
+            if self._module is not None:
+                counts, declared = _binding_counts(self._module)
+            once = {name for name, count in counts.items() if count == 1}
+            self._module_name_sets = (once, declared)
+        return self._module_name_sets
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         """
@@ -1429,6 +1673,7 @@ class Checker(ast.NodeVisitor):
         """Make `name` hold an unknown value (no schema, no definition)."""
         self.dfs.pop(name, None)
         self.definitions.pop(name, None)
+        self._functions.pop(name, None)
         # Its index and columns axis may be named
         self._named_index.add(name)
         self._named_columns.add(name)
@@ -1478,14 +1723,30 @@ class Checker(ast.NodeVisitor):
         self.definitions = {
             k: v for k, v in saved_definitions.items() if k not in local_names
         }
+        saved_functions = self._functions
+        # A function body may run after enclosing functions are rebound, so
+        # only those bound once in the whole module (by their definition)
+        # are known in it
+        if deferred and saved_functions:
+            bound_once = self._module_names()[0]
+            self._functions = {
+                k: v
+                for k, v in saved_functions.items()
+                if k not in local_names and k in bound_once
+            }
+        else:
+            self._functions = {
+                k: v for k, v in saved_functions.items() if k not in local_names
+            }
         try:
             self.generic_visit(node)
         finally:
             inner_dfs = self.dfs
-            self.dfs, self.definitions, self._quiet = (
+            self.dfs, self.definitions, self._quiet, self._functions = (
                 saved_dfs,
                 saved_definitions,
                 saved_quiet,
+                saved_functions,
             )
 
         # Columns the function may add are kept, and removals ignored, so
@@ -1506,7 +1767,10 @@ class Checker(ast.NodeVisitor):
     def _is_frame_root(self, name: str | None) -> bool:
         """Whether a chain starting at `name` can evaluate to a frame."""
         return name is not None and (
-            name in self.dfs or name in self.pandas_aliases or name in self.pandas_names
+            name in self.dfs
+            or name in self.pandas_aliases
+            or name in self.pandas_names
+            or name in self._functions
         )
 
     def _report(self, frame_name: str | None, diag: diagnostic.Diagnostic) -> None:
@@ -1539,6 +1803,7 @@ class Checker(ast.NodeVisitor):
                 # import pandas or import pandas as pd
                 self.pandas_aliases.add(alias.asname or alias.name)
             self._bound.add(alias.asname or alias.name.partition(".")[0])
+            self._functions.pop(alias.asname or alias.name.partition(".")[0], None)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -1554,6 +1819,7 @@ class Checker(ast.NodeVisitor):
         for alias in node.names:
             local_name = alias.asname or alias.name
             self._bound.add(local_name)
+            self._functions.pop(local_name, None)
             if node.module == "pandas" and alias.name != "*":
                 self.pandas_names[local_name] = alias.name
         self.generic_visit(node)
@@ -1803,6 +2069,9 @@ class Checker(ast.NodeVisitor):
                 if frame is None:
                     return None
                 return f"{frame[0]}.{window[1]}(...).{method_name}(...)", frame[1]
+            case ast.Call(func=ast.Name(id=name)) if name in self._functions:
+                # mk(...), a function defined in the module
+                return f"{name}(...)", set(self._functions[name].columns)
             case ast.Call(func=ast.Attribute(value=inner, attr=method_name)):
                 if (grouped := self._eval_grouped(expr)) is not None:
                     # df.groupby("k"), df.groupby("k").sum(), s.reset_index()
@@ -2196,6 +2465,8 @@ class Checker(ast.NodeVisitor):
                     return self._pandas_call_may_name_index(
                         pandas_function[1], args, keywords
                     )
+                case ast.Call(func=ast.Name(id=name)) if name in self._functions:
+                    return self._functions[name].named_index
                 case ast.Call(
                     func=ast.Attribute(value=inner, attr=method),
                     args=args,
@@ -2352,6 +2623,8 @@ class Checker(ast.NodeVisitor):
                     ):
                         return True
                     return self._any_frame(args, keywords, self._columns_may_be_named)
+                case ast.Call(func=ast.Name(id=name)) if name in self._functions:
+                    return self._functions[name].named_columns
                 case ast.Call(
                     func=ast.Attribute(value=inner, attr=method),
                     args=args,
@@ -3061,6 +3334,7 @@ class Checker(ast.NodeVisitor):
                     # `except E as e` rebinds e
                     self.dfs.pop(handler.name, None)
                     self.definitions.pop(handler.name, None)
+                    self._functions.pop(handler.name, None)
                 self.visit(handler)
                 outcomes.append(
                     (self._branch_exits(handler.body), self._save_state(names))
@@ -3151,6 +3425,7 @@ class Checker(ast.NodeVisitor):
         }
         for name in captured:
             self._bound.add(name)
+            self._functions.pop(name, None)
             self.dfs.pop(name, None)
             self.definitions.pop(name, None)
 
@@ -3442,6 +3717,16 @@ class Checker(ast.NodeVisitor):
             or _operands(value) is not None
             or _window_aggregation(value) is not None
         ) and (frame := self._eval_frame(value)) is not None:
+            self._bind_frame(var_name, value, frame[1])
+            return
+
+        # Frames returned by functions defined in the module: df = mk()
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in self._functions
+            and (frame := self._eval_frame(value)) is not None
+        ):
             self._bind_frame(var_name, value, frame[1])
             return
 
