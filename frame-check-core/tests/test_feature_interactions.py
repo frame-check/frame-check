@@ -204,3 +204,58 @@ def test_function_returns_with_other_features_flagged(body: str):
 )
 def test_function_returns_with_other_features_silent(body: str):
     assert missing(check(body)) == []
+
+
+# --- named constants and loops x groupby / .at / other features ---
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'cols = ["a", "zz"]\ndf.groupby("k")[cols].sum()',
+        'c = "zz"\ndf.groupby("k")[c].sum()',
+        'for c in ["a", "zz"]:\n    df.groupby("k")[c].sum()',
+        'c = "a"\ndf.groupby("k")[c].sum().reset_index()["zz"]',
+        'cols = ["a"]\ndf.groupby("k")[cols].sum().reset_index()["zz"]',
+        'cols = ["a", "b"]\ng = df.groupby("k")[cols].sum()\ng.zz',
+        'key = "zz"\ndf.groupby(key).sum()',
+        'agg = {"zz": "sum"}\ndf.groupby("k").agg(agg)',
+        'c = "zz"\ndf.at[0, c]',
+        'for c in ["a", "zz"]:\n    df.at[0, c]',
+        'cols = ["a", "zz"]\ndf.explode(cols)',
+        'cols = ["zz"]\ndf.duplicated(subset=cols)',
+        'c = "zz"\ndf.set_index(c)',
+        'c = "a"\nd = df.set_index(c)\nd.reset_index()["zz"]',
+        'cols = ["a", "zz"]\ndf.shift()[cols]',
+        'for c in ["a", "zz"]:\n    df.shift()[c]',
+        'names = ["p", "q"]\no = pd.read_csv("f", names=names)\no["zz"]',
+        (
+            "def mk():\n"
+            '    return pd.DataFrame({"a": [1]}).set_index("a")\n'
+            'for c in ["a", "zz"]:\n'
+            "    mk().reset_index()[c]"
+        ),
+    ],
+)
+def test_constants_with_other_features_flagged(body: str):
+    assert len(check(body).diagnostics) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'for c in ["a", "b"]:\n    df.groupby("k")[c].sum()',
+        'c = "a"\ndf.groupby("k")[c].sum().reset_index()["a"]',
+        'cols = ["a"]\ng = df.groupby("k")[cols].sum().reset_index()\ng["a"]\ng["k"]',
+        # The list may change
+        'cols = ["a"]\ncols.append("zz")\ndf.groupby("k")[cols].sum()',
+        'for c in ["a", "b"]:\n    df.at[0, c]',
+        'for c in ["a", "zz"]:\n    if c in df:\n        df.groupby("k")[c].sum()',
+        'for c in ["a", "zz"]:\n    if c in df.columns:\n        df.at[0, c]',
+        "def f(c):\n    return df.groupby('k')[c].sum()",
+        'c = "a"\nd = df.set_index(c)\nd.reset_index()["a"]',
+        'for c in ["a", "b"]:\n    df.shift()[c]\n    df.set_index("k")[c]',
+    ],
+)
+def test_constants_with_other_features_silent(body: str):
+    assert missing(check(body)) == []

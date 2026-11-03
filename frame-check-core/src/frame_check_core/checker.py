@@ -2911,12 +2911,19 @@ class Checker(ast.NodeVisitor):
                     case _:
                         return None
                 single = literal_label(key)
+                series = True
                 if single is not None:
                     labels = [single]
                 elif isinstance(key, ast.List):
                     if (listed := _constant_labels(key.elts)) is None:
                         return None
-                    labels = listed
+                    labels, series = listed, False
+                elif (named := self._named_list(key)) is not None:
+                    # cols = ["a", "b"]; df.groupby("k")[cols]
+                    labels, series = named, False
+                elif (keyed := self._key_labels(key)) is not None:
+                    # c = "a" or `for c in ["a", "b"]`: df.groupby("k")[c]
+                    labels = keyed
                 else:
                     return None
                 missing = [col for col in labels if col not in gb.columns]
@@ -2932,12 +2939,13 @@ class Checker(ast.NodeVisitor):
                             available_cols=list(gb.columns),
                         ),
                     )
-                if missing:
+                if missing or (series and len(labels) > 1):
+                    # A loop variable selects a different column each time
                     return None
                 return (
                     f"{label}[...]",
                     frame_label,
-                    groupby.select(gb, labels, series=single is not None),
+                    groupby.select(gb, labels, series=series),
                 )
             case ast.Call(func=ast.Attribute(value=inner, attr=method)):
                 return self._eval_grouped_call(expr, inner, method)
@@ -4717,11 +4725,18 @@ class Checker(ast.NodeVisitor):
         match node:
             case ast.Subscript(
                 value=ast.Attribute(value=inner, attr="at"),
-                slice=ast.Tuple(elts=[_, ast.Constant() as column]),
+                slice=ast.Tuple(elts=[_, column]),
                 ctx=ast.Load(),
-            ) if literal_label(column) is not None:
+            ) if (
+                labels := (
+                    [label]
+                    if (label := literal_label(column)) is not None
+                    else self._key_labels(column)
+                )
+            ) is not None:
+                # Also a name or loop variable holding labels (see _key_labels)
                 if (frame := self._eval_frame(inner)) is not None:
-                    self._select(frame, [column], node, ".at[...]")
+                    self._select_labels(frame, labels, node, ".at[...]")
                 return self.generic_visit(node)
 
         # Selections on a GroupBy: df.groupby("k")[["a", "b"]]
