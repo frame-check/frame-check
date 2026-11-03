@@ -102,3 +102,45 @@ def test_groupby_with_index_tracking_flagged(body: str):
 )
 def test_groupby_with_index_tracking_silent(body: str):
     assert missing(check(body)) == []
+
+
+# --- attribute access x shape-preserving / groupby / set_index ---
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "df.shift().zz",
+        "d = df.shift()\nd.zz",
+        "df.rolling(2).mean().zz",
+        'g = df.groupby("k").sum()\ng.zz',
+        # Index levels aren't attributes
+        'g = df.groupby("k").sum()\ng.k',
+        'd = df.set_index("a")\nd.a',
+        'df.groupby("k").agg(t=("a", "sum")).zz',
+        'o = pd.read_csv("f", names=["p", "q"])\no.zz',
+        "df.combine_first(df).zz",
+    ],
+)
+def test_attribute_access_with_other_features_flagged(body: str):
+    assert len(check(body).diagnostics) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "d = df.shift()\nd.a",
+        'g = df.groupby("k").sum()\ng.a',
+        'd = df.set_index("a").reset_index()\nd.a',
+        'df.groupby("k").a.sum()',
+        'df.groupby("k").sum().reset_index().k',
+        'df.groupby("k").agg(t=("a", "sum")).t',
+        'o = pd.read_csv("f", names=["p", "q"])\no.p',
+        "df.value_counts().reset_index().count",
+        "df.cumsum().cumsum",
+        'df.groupby("k").sum().index',
+        'd = df.set_index("a")\nd.index.name',
+    ],
+)
+def test_attribute_access_with_other_features_silent(body: str):
+    assert missing(check(body)) == []
