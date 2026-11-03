@@ -49,17 +49,57 @@ def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResul
             return None, None
 
 
-# Note: both read_csv and read_excel have the same usecols handling
-# hence we can re-use the same function
-@PD.register("read_csv")
 @PD.register("read_excel")
-def pd_read_csv_and_excel(
-    args: list[Result], keywords: dict[str, Result]
-) -> PDFuncResult:
-    usecols = idx_or_key(args, keywords, key="usecols")
+def pd_read_excel(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
+    if isinstance(keywords.get("usecols"), str):
+        # Excel column letters and ranges ("A:C"), not names
+        return None, None
+    return _usecols_columns(keywords), None
+
+
+# read_table and read_fwf parse text like read_csv and share its arguments
+@PD.register("read_csv")
+@PD.register("read_fwf")
+@PD.register("read_table")
+def pd_read_text(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
+    if UNPACKED in keywords or keywords.get("chunksize") is not None:
+        # A TextFileReader, not a frame
+        return None, None
+    if keywords.get("iterator", False) is not False:
+        return None, None
+    if "usecols" in keywords:
+        return _usecols_columns(keywords), None
+    if "names" in keywords:
+        return _names_columns(keywords), None
+    return None, None
+
+
+def _names_columns(keywords: dict[str, Result]) -> set[Label] | None:
+    """
+    The columns of a text reader given `names=`.
+
+    They are exactly the names, whatever the file holds: missing fields are
+    NaN, and extra leading fields become the index. Unless index_col= moves
+    some into the index, or names repeat (ValueError).
+    """
+    names = keywords["names"]
+    index_col = keywords.get("index_col")
+    if index_col is not None and index_col is not False:
+        return None
+    if not isinstance(names, list) or not all(is_label(n) for n in names):
+        return None
+    columns = {n for n in names if is_label(n)}
+    if len(columns) < len(names):
+        return None
+    return columns
+
+
+def _usecols_columns(keywords: dict[str, Result]) -> set[Label] | None:
+    """The columns of a reader given `usecols=` (read_csv, read_excel)."""
+    usecols = keywords.get("usecols")
     match usecols:
         case str():
-            return {usecols}, None
+            return {usecols}
         case list():
             # Flatten and resolve variables (if a variable is a list, expand it)
             cols: set[Label] = set()
@@ -69,7 +109,7 @@ def pd_read_csv_and_excel(
                 elif is_label(col):
                     cols.add(col)
             if all(isinstance(col, str) for col in cols):
-                return cols, None
+                return cols
             # Integers select columns by position: without a header row
             # (header=None, no names=) they keep their position as label;
             # otherwise the selected names aren't known
@@ -79,10 +119,10 @@ def pd_read_csv_and_excel(
                 and UNPACKED not in keywords
                 and all(isinstance(col, int) for col in cols)
             ):
-                return cols, None
-            return None, None
+                return cols
+            return None
         case _:
-            return None, None
+            return None
 
 
 @PD.register("read_json")
