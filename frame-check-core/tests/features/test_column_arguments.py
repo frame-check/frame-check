@@ -14,10 +14,10 @@ def columns(fc: Checker, name: str) -> set:
     return set(fc.dfs[name].columns.keys())
 
 
-# --- EC-12: column arguments ---
+# --- EC-13: column arguments ---
 
 
-@pytest.mark.support(code="#EC-12")
+@pytest.mark.support(code="#EC-13")
 def test_ec_12_column_arguments_must_exist():
     fc = check(
         'df.explode("zz")\n'

@@ -98,6 +98,13 @@ description = "Creates a DataFrame from a dictionary using the class method."
 tested = true
 supported = true
 
+[dataframe_creation_methods.dcms_17]
+title = "From CSV with names"
+code = """pd.read_csv('file.csv', names=['a', 'b'])"""
+description = "The columns are exactly the given names (also for read_table and read_fwf), unless index_col= moves some into the index."
+tested = true
+supported = true
+
 [column_assignment_methods]
 
 [column_assignment_methods.cam_1]
@@ -275,6 +282,13 @@ description = "Updates existing columns with values from another DataFrame."
 tested = true
 supported = true
 
+[column_assignment_methods.cam_26]
+title = "combine_first"
+code = """df = df.combine_first(other)"""
+description = "The result has the union of both frames' columns."
+tested = true
+supported = true
+
 [column_removal_methods]
 
 [column_removal_methods.crm_1]
@@ -368,6 +382,13 @@ description = "Keeps only specified columns and reorders them, removing all othe
 tested = true
 supported = true
 
+[column_removal_methods.crm_14]
+title = "set_index"
+code = """df = df.set_index('A')"""
+description = "Moves the key columns into the index (unless drop=False); missing keys are reported, and reset_index() turns the levels back into columns."
+tested = true
+supported = true
+
 [edge_cases]
 
 [edge_cases.ec_1]
@@ -451,5 +472,12 @@ supported = true
 title = "Shape-preserving methods and operators"
 code = """d = df.shift(); d = df * 2; d = df.rolling(3).mean()"""
 description = "Element-wise, cumulative and window results keep the columns (corr/describe/agg a subset)."
+tested = true
+supported = true
+
+[edge_cases.ec_13]
+title = "Column arguments"
+code = """df.explode('A')"""
+description = "Labels passed to explode, duplicated(subset=), value_counts(subset=), to_csv(columns=) or read with df.at[row, 'A'] must be columns."
 tested = true
 supported = true
