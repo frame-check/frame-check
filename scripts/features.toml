@@ -495,3 +495,10 @@ code = """df.col.sum()"""
 description = "df.col reads column 'col' unless it's a DataFrame attribute; unknown names raise AttributeError."
 tested = true
 supported = true
+
+[edge_cases.ec_15]
+title = "Frames returned by local functions"
+code = """def load(path): return pd.read_csv(path, usecols=['A'])"""
+description = "Calls of functions defined in the module return the frame their body builds, when it doesn't depend on parameters or enclosing state."
+tested = true
+supported = true
