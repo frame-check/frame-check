@@ -350,3 +350,21 @@ def test_pipeline_example():
         "internal_id",
         "totla",
     )
+
+
+def test_conditional_alias_does_not_leave_stale_inputs():
+    check(
+        """
+        def pick(left, right, flag):
+            if flag:
+                return left
+            return right
+        other = pd.DataFrame({"b": [2]})
+        selected = pick(df, other, flag)
+        selected["added"] = 1
+        df["added"]
+        other["added"]
+        selected["typo"]
+    """,
+        "typo",
+    )

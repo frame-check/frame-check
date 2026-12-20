@@ -2009,7 +2009,11 @@ class Checker(ast.NodeVisitor):
                 self._known_index(arg),
                 self._column_order(arg, frame[1]),
             )
-        if not frames or (receiver is not None and next(iter(args)) not in frames):
+        if (
+            not frames
+            or any(source not in self.dfs for source in sources.values())
+            or (receiver is not None and next(iter(args)) not in frames)
+        ):
             return None
         cache_key = None
         if len(args) == 1 and len(fn.body) == 1 and isinstance(fn.body[0], ast.Return):
@@ -2024,6 +2028,60 @@ class Checker(ast.NodeVisitor):
             return None
 
         self._budget.remaining -= 1
+        child = self._helper_scope(fn, args, frames, sources)
+        for stmt in fn.body:
+            child.visit(stmt)
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                break
+        for diag in child.diagnostics:
+            if diag not in self.diagnostics:
+                self.diagnostics.append(diag)
+        exits = _always_exits(fn.body)
+        if not exits:
+            child._record_exit(None)
+        self._apply_effects(child, sources)
+        result = _merge_returns(child._returns) if exits and child._returns else None
+        if result is not None and child._returned_aliases:
+            aliases = set(child._returned_aliases)
+            if len(aliases) == 1 and (anchor_name := aliases.pop()) is not None:
+                self._call_alias[key] = sources[anchor_name[1:]]
+            elif len(aliases) > 1:
+                # A subsequent write through the result may change any of
+                # these inputs. Do not retain potentially stale aliases.
+                for anchor in aliases:
+                    if anchor is not None:
+                        self._untrack(sources[anchor[1:]])
+        # Cache only receiver-method chains with no external references.
+        # Calls into other helpers may mutate inputs or depend on scope.
+        if (
+            cache_key is not None
+            and result is not None
+            and not child.diagnostics
+            and key not in self._call_alias
+            and isinstance(fn.body[0], ast.Return)
+            and not isinstance(fn.body[0].value, ast.Name)
+            and all(
+                (not isinstance(n, ast.Name) or n.id in frames)
+                and (
+                    not isinstance(n, ast.Call)
+                    or isinstance(n.func, ast.Attribute)
+                    and n.func.attr in _INDEX_PRESERVING_METHODS
+                )
+                for n in ast.walk(fn.body[0])
+            )
+        ):
+            self._summaries[cache_key] = result
+        self._calls[key] = result
+        return result
+
+    def _helper_scope(
+        self,
+        fn: ast.FunctionDef,
+        args: dict[str, ast.expr],
+        frames: dict[str, _FrameSchema],
+        sources: dict[str, str],
+    ) -> "Checker":
+        """Isolate expression caches and local bindings for a single call."""
         child = Checker()
         child._budget = self._budget
         child._eligible = self._eligible
@@ -2066,16 +2124,10 @@ class Checker(ast.NodeVisitor):
                 child._bind_alias("@" + param, param)
                 child._inputs.add("@" + param)
 
-        for stmt in fn.body:
-            child.visit(stmt)
-            if isinstance(stmt, (ast.Return, ast.Raise)):
-                break
-        for diag in child.diagnostics:
-            if diag not in self.diagnostics:
-                self.diagnostics.append(diag)
-        exits = _always_exits(fn.body)
-        if not exits:
-            child._record_exit(None)
+        return child
+
+    def _apply_effects(self, child: "Checker", sources: dict[str, str]) -> None:
+        """Merge all normal exits for each caller-owned input object."""
         for anchor in child._inputs:
             source = sources[anchor[1:]]
             effect = _merge_returns([state[anchor] for state in child._effects])
@@ -2095,33 +2147,6 @@ class Checker(ast.NodeVisitor):
                             flags.add(alias)
                         else:
                             flags.discard(alias)
-        result = _merge_returns(child._returns) if exits else None
-        if result is not None and child._returned_aliases:
-            aliases = set(child._returned_aliases)
-            if len(aliases) == 1 and (anchor_name := aliases.pop()) is not None:
-                self._call_alias[key] = sources[anchor_name[1:]]
-        # Cache only receiver-method chains with no external references.
-        # Calls into other helpers may mutate inputs or depend on scope.
-        if (
-            cache_key is not None
-            and result is not None
-            and not child.diagnostics
-            and key not in self._call_alias
-            and isinstance(fn.body[0], ast.Return)
-            and not isinstance(fn.body[0].value, ast.Name)
-            and all(
-                (not isinstance(n, ast.Name) or n.id in frames)
-                and (
-                    not isinstance(n, ast.Call)
-                    or isinstance(n.func, ast.Attribute)
-                    and n.func.attr in _INDEX_PRESERVING_METHODS
-                )
-                for n in ast.walk(fn.body[0])
-            )
-        ):
-            self._summaries[cache_key] = result
-        self._calls[key] = result
-        return result
 
     def _record_exit(self, value: ast.expr | None) -> None:
         """Snapshot in-place effects before the visitor moves to another path."""
