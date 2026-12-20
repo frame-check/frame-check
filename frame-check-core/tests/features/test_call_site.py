@@ -285,3 +285,68 @@ def test_direct_and_piped_diagnostics_are_deduplicated():
     """,
         "typo",
     )
+
+
+def test_order_survives_calls_without_cross_contaminating_cache():
+    fc = Checker.check(
+        HEADER
+        + """
+def clone(x):
+    return x.copy()
+first = pd.DataFrame({"b": [1], "a": [2]})
+second = pd.DataFrame({"a": [1], "b": [2]})
+one = clone(first)
+two = second.pipe(clone)
+three = clone(first)
+"""
+    )
+    assert fc.dfs["one"].order == fc.dfs["three"].order == ("b", "a")
+    assert fc.dfs["two"].order == ("a", "b")
+    assert len(fc._summaries) == 2
+
+
+def test_conflicting_order_keeps_labels():
+    fc = Checker.check(
+        HEADER
+        + """
+def select(x, flag):
+    if flag:
+        return x[["a", "b"]]
+    return x[["b", "a"]]
+out = select(pd.DataFrame({"a": [1], "b": [2]}), flag)
+out["bad"]
+"""
+    )
+    assert fc.dfs["out"].order is None
+    assert set(fc.dfs["out"].columns) == {"a", "b"}
+    assert len(fc.diagnostics) == 1
+
+
+def test_order_invalidated_by_mutation():
+    fc = Checker.check(
+        HEADER
+        + """
+def change(x):
+    x["b"] = 1
+change(df)
+"""
+    )
+    assert fc.dfs["df"].order is None
+
+
+def test_pipeline_example():
+    check(
+        """
+        def clean(df):
+            return df.drop(columns=["internal_id"])
+        def enrich(df):
+            return df.assign(total=df["price"] * df["quantity"])
+        sales = pd.DataFrame({"internal_id": [1], "price": [10], "quantity": [2]})
+        result = sales.pipe(clean).pipe(enrich)
+        result["total"]
+        result["internal_id"]
+        result["totla"]
+    """,
+        "internal_id",
+        "totla",
+    )

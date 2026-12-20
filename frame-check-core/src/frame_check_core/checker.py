@@ -96,6 +96,7 @@ def _same_state(a: _State, b: _State) -> bool:
             x.mode != y.mode
             or x.columns != y.columns
             or x.index != y.index
+            or x.order != y.order
             or pairs.setdefault(id(y), id(x)) != id(x)
         ):
             return False
@@ -126,7 +127,7 @@ def _state_signature(state: _State) -> tuple[object, ...]:
     trackers, values, named, named_columns = state
     return (
         {
-            name: (len(t.columns), t.index is None)
+            name: (len(t.columns), t.index is None, t.order is None)
             for name, t in trackers.items()
             if t is not None
         },
@@ -268,14 +269,20 @@ class _CallBudget:
 
 
 @dataclass(frozen=True, slots=True)
-class _Returned:
-    """The frame a locally defined function returns (see `Checker.visit_FunctionDef`)."""
+class _FrameSchema:
+    """Immutable call boundary. Columns include every possible label.
+
+    None in place of a schema means unknown. A union of alternative
+    schemas is a partial result: only labels outside the union are errors.
+    Order and index names survive only when the paths agree.
+    """
 
     columns: frozenset[Label]
     named_index: bool
     named_columns: bool
     # The names of its index levels, if known exactly (see `_known_index`)
     index: tuple[Label | None, ...] | None = None
+    order: tuple[Label, ...] | None = None
 
 
 def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -344,7 +351,7 @@ def _binding_counts(tree: ast.AST) -> tuple[dict[str, int], set[str]]:
     return counts, declared
 
 
-def _merge_returns(returns: list[_Returned | None]) -> _Returned | None:
+def _merge_returns(returns: list[_FrameSchema | None]) -> _FrameSchema | None:
     """
     The frame a function returns, from the frames of its `return`s.
 
@@ -356,11 +363,13 @@ def _merge_returns(returns: list[_Returned | None]) -> _Returned | None:
         return None
     known = [r for r in returns if r is not None]
     indexes = {r.index for r in known}
-    return _Returned(
+    orders = {r.order for r in known}
+    return _FrameSchema(
         frozenset().union(*(r.columns for r in known)),
         any(r.named_index for r in known),
         any(r.named_columns for r in known),
         indexes.pop() if len(indexes) == 1 else None,
+        orders.pop() if len(orders) == 1 else None,
     )
 
 
@@ -1712,23 +1721,23 @@ class Checker(ast.NodeVisitor):
         # Functions defined in this module whose returned frame is known, by
         # the name they are bound to in the current scope (see
         # _visit_function)
-        self._functions: dict[str, _Returned] = {}
+        self._functions: dict[str, _FrameSchema] = {}
         self._helpers: dict[str, ast.FunctionDef] = {}
         # Pure, single-frame transformations can reuse a summary across
         # expressions. The per-expression cache also covers impure calls.
-        self._summaries: dict[tuple[ast.FunctionDef, _Returned], _Returned] = {}
+        self._summaries: dict[tuple[ast.FunctionDef, _FrameSchema], _FrameSchema] = {}
         self._eligible: dict[ast.FunctionDef, bool] = {}
         self._active: tuple[ast.FunctionDef, ...] = ()
         self._budget = _CallBudget()
-        self._calls: dict[int, _Returned | None] = {}
+        self._calls: dict[int, _FrameSchema | None] = {}
         self._call_alias: dict[int, str] = {}
         self._inputs: set[str] = set()
-        self._effects: list[dict[str, _Returned | None]] = []
+        self._effects: list[dict[str, _FrameSchema | None]] = []
         self._returned_aliases: list[str | None] = []
         # The frames returned so far by the function being visited (None
         # for an unknown value), or None outside a function whose result
         # is inferred
-        self._returns: list[_Returned | None] | None = None
+        self._returns: list[_FrameSchema | None] | None = None
         # Ids of the statements directly in the current module or function
         # body (not in a nested block), whose definitions always run
         self._direct: set[int] = set()
@@ -1947,7 +1956,7 @@ class Checker(ast.NodeVisitor):
         self._functions.pop(node.name, None)
         self.generic_visit(node)
 
-    def _call_helper(self, call: ast.Call) -> _Returned | None:
+    def _call_helper(self, call: ast.Call) -> _FrameSchema | None:
         """Analyze a local helper once per expression in this invocation."""
         key = id(call)
         if key in self._calls:
@@ -1993,11 +2002,12 @@ class Checker(ast.NodeVisitor):
                 return None
             if source is not None and source in self.dfs:
                 sources[param] = source
-            frames[param] = _Returned(
+            frames[param] = _FrameSchema(
                 frozenset(frame[1]),
                 self._index_may_be_named(arg),
                 self._columns_may_be_named(arg),
                 self._known_index(arg),
+                self._column_order(arg, frame[1]),
             )
         if not frames or (receiver is not None and next(iter(args)) not in frames):
             return None
@@ -2046,6 +2056,7 @@ class Checker(ast.NodeVisitor):
                     continue
             tracker = Tracker.new_with_columns(param, list(schema.columns))
             tracker.index = schema.index
+            tracker.order = schema.order
             child.dfs[param] = tracker
             if schema.named_index:
                 child._named_index.add(param)
@@ -2074,6 +2085,7 @@ class Checker(ast.NodeVisitor):
                 original = self.dfs[source]
                 original.set_columns(set(effect.columns))
                 original.index = effect.index
+                original.order = effect.order
                 for alias in [source, *self._aliases(source)]:
                     for flags, named in (
                         (self._named_index, effect.named_index),
@@ -2115,17 +2127,18 @@ class Checker(ast.NodeVisitor):
         """Snapshot in-place effects before the visitor moves to another path."""
         if not self._inputs:
             return
-        state: dict[str, _Returned | None] = {}
+        state: dict[str, _FrameSchema | None] = {}
         alias = None
         for name in self._inputs:
             tracker = self.dfs.get(name)
             state[name] = None
             if tracker is not None:
-                state[name] = _Returned(
+                state[name] = _FrameSchema(
                     frozenset(tracker.columns),
                     name in self._named_index,
                     name in self._named_columns,
                     tracker.index,
+                    tracker.order,
                 )
                 returned_name = (
                     value.id
@@ -2146,18 +2159,20 @@ class Checker(ast.NodeVisitor):
         returned = None
         if isinstance(value, ast.Name):
             if (tracker := self.dfs.get(value.id)) is not None:
-                returned = _Returned(
+                returned = _FrameSchema(
                     frozenset(tracker.columns),
                     value.id in self._named_index,
                     value.id in self._named_columns,
                     self._known_index(value),
+                    tracker.order,
                 )
         elif value is not None and (frame := self._eval_frame(value)) is not None:
-            returned = _Returned(
+            returned = _FrameSchema(
                 frozenset(frame[1]),
                 self._index_may_be_named(value),
                 self._columns_may_be_named(value),
                 self._known_index(value),
+                self._column_order(value, frame[1]),
             )
         self._returns.append(returned)
         if self._active and self._scopes[-1][0] is self._active[-1]:
@@ -2736,6 +2751,7 @@ class Checker(ast.NodeVisitor):
 
         # Register the new DataFrame
         self.dfs[target] = Tracker.new_with_columns(target, columns=list(frame[1]))
+        self.dfs[target].order = self._column_order(value, frame[1])
         self._update_named_index(target, value)
         self._update_named_columns(target, value)
         return True
@@ -3293,6 +3309,7 @@ class Checker(ast.NodeVisitor):
         existing tracker is diffed instead of rebuilt, which also keeps
         column dependencies.
         """
+        order = self._column_order(value, columns)
         tracker = self.dfs.get(target)
         if tracker is not None and _root_name(value) == target:
             self._unshare(target).set_columns(set(columns))
@@ -3300,6 +3317,46 @@ class Checker(ast.NodeVisitor):
             self.dfs[target] = Tracker.new_with_columns(target, columns=list(columns))
         self._update_named_index(target, value)
         self._update_named_columns(target, value)
+        self.dfs[target].order = order
+
+    def _column_order(
+        self, expr: ast.expr, columns: Iterable[Label]
+    ) -> tuple[Label, ...] | None:
+        """Only explicit, unique labels establish positional information."""
+        match expr:
+            case ast.Name(id=name) if name in self.dfs:
+                return self.dfs[name].order
+            case ast.Call() if (summary := self._calls.get(id(expr))) is not None:
+                return summary.order
+            case ast.Call(
+                func=ast.Attribute(value=inner, attr="copy" | "head" | "tail")
+            ):
+                return self._column_order(inner, columns)
+            case ast.Call(func=func, args=args) if (
+                pd := self._pandas_function(func)
+            ) and pd[1] == "DataFrame":
+                explicit = _keyword(expr, "columns")
+                data = args[0] if args else _keyword(expr, "data")
+                if isinstance(explicit, ast.List):
+                    keys = explicit.elts
+                elif explicit is None and len(args) < 3 and isinstance(data, ast.Dict):
+                    keys = [k for k in data.keys if k is not None]
+                    if len(keys) != len(data.keys):
+                        return None
+                else:
+                    return None
+            case ast.Subscript(slice=ast.List(elts=keys)):
+                pass
+            case _:
+                return None
+        labels = _constant_labels(keys)
+        if (
+            labels is None
+            or len(labels) != len(set(labels))
+            or set(labels) != set(columns)
+        ):
+            return None
+        return tuple(labels)
 
     def _update_named_index(self, target: str, value: ast.expr) -> None:
         """
@@ -4131,6 +4188,8 @@ class Checker(ast.NodeVisitor):
                 # Outcomes of different modes can't be combined
                 continue
             reused.add(id(base))
+            orders = {t.order for t in outcomes}
+            base.order = orders.pop() if len(orders) == 1 else None
             base.columns = columns
             indexes = {t.index for t in outcomes}
             base.index = indexes.pop() if len(indexes) == 1 else None

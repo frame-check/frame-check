@@ -14,7 +14,7 @@ class Tracker[M: Strict | Relaxed]:
     In 'relaxed' mode: Missing dependencies are auto-created, never returns errors.
     """
 
-    __slots__ = ("_is_strict", "columns", "id_", "index", "mode")
+    __slots__ = ("_is_strict", "columns", "id_", "index", "mode", "order")
 
     def __init__(self, id_: str, mode: M = "strict") -> None:  # type: ignore[assignment]
         self.id_ = id_
@@ -22,6 +22,8 @@ class Tracker[M: Strict | Relaxed]:
         # The names of the index levels (None for an unnamed level), when
         # known exactly, e.g. ("a",) after set_index("a"); None if not known
         self.index: tuple[Label | None, ...] | None = None
+        # Dict iteration order is incidental: handlers often supply sets.
+        self.order: tuple[Label, ...] | None = None
         self.mode = mode
         self._is_strict = mode == "strict"
 
@@ -109,6 +111,8 @@ class Tracker[M: Strict | Relaxed]:
         columns = self.columns  # Local reference for faster lookups
 
         # Case 1: Adding a column without dependencies (e.g., df['X'] = 1)
+        if column not in columns:
+            self.order = None
         if depends_on is None:
             if column not in columns:
                 columns[column] = set()
@@ -150,6 +154,7 @@ class Tracker[M: Strict | Relaxed]:
         Args:
             columns: The complete set of columns the DataFrame now has.
         """
+        self.order = None
         current = self.columns
         for column in current.keys() - columns:
             del current[column]
@@ -160,6 +165,7 @@ class Tracker[M: Strict | Relaxed]:
         """Return an independent copy of this tracker."""
         tracker: Tracker[M] = Tracker(self.id_, mode=self.mode)
         tracker.columns = {col: set(deps) for col, deps in self.columns.items()}
+        tracker.order = self.order
         tracker.index = self.index
         return tracker
 
