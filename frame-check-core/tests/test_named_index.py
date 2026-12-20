@@ -170,3 +170,27 @@ def test_readers_restoring_a_named_index(reader: str, named: bool):
     """Untracked frames, so checked on the named-index state directly."""
     fc = Checker.check("import pandas as pd\n")
     assert fc._index_may_be_named(ast.parse(reader, mode="eval").body) is named
+
+
+@pytest.mark.parametrize(
+    ("concat", "read"),
+    [
+        ('pd.concat([df, df], keys=["k1", "k2"])', "level_0"),
+        ('pd.concat([df, df], keys=["k1", "k2"])', "level_1"),
+        ('pd.concat([df, df], keys=["k1", "k2"], names=["src"])', "src"),
+        ('pd.concat({"k1": df, "k2": df})', "level_0"),
+        ('pd.concat(objs={"k1": df, "k2": df})', "level_0"),
+    ],
+)
+def test_concat_keys_make_a_multiindex(concat: str, read: str):
+    """reset_index then adds level_0, level_1 (or the names) as columns."""
+    fc = Checker.check(PLAIN + f"c = {concat}.reset_index()\nc[{read!r}]\n")
+    assert fc.diagnostics == []
+    fc = Checker.check(PLAIN + f"c = {concat}\nc = c.reset_index()\nc[{read!r}]\n")
+    assert fc.diagnostics == []
+
+
+def test_concat_without_keys_resets_to_index_column():
+    fc = Checker.check(PLAIN + 'c = pd.concat([df, df]).reset_index()\nc["index"]\n')
+    assert fc.diagnostics == []
+    assert set(fc.dfs["c"].columns) == {"index", "a", "k"}

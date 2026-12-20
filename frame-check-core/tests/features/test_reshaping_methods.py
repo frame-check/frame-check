@@ -8,6 +8,7 @@ produce diagnostics); labels that pandas rejects with a KeyError are reported.
 
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 
 SETUP = """
 import pandas as pd
@@ -22,7 +23,7 @@ def _pandas_columns(expr: str) -> list:
     return list(eval(expr, namespace).columns)
 
 
-def _checker_columns(expr: str) -> set[str] | None:
+def _checker_columns(expr: str) -> set[Label] | None:
     fc = Checker.check(SETUP + f"out = {expr}\n")
     assert fc.diagnostics == []
     tracker = fc.dfs.get("out")

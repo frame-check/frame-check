@@ -98,6 +98,13 @@ description = "Creates a DataFrame from a dictionary using the class method."
 tested = true
 supported = true
 
+[dataframe_creation_methods.dcms_17]
+title = "From CSV with names"
+code = """pd.read_csv('file.csv', names=['a', 'b'])"""
+description = "The columns are exactly the given names (also for read_table and read_fwf), unless index_col= moves some into the index."
+tested = true
+supported = true
+
 [column_assignment_methods]
 
 [column_assignment_methods.cam_1]
@@ -275,6 +282,20 @@ description = "Updates existing columns with values from another DataFrame."
 tested = true
 supported = true
 
+[column_assignment_methods.cam_26]
+title = "combine_first"
+code = """df = df.combine_first(other)"""
+description = "The result has the union of both frames' columns."
+tested = true
+supported = true
+
+[column_assignment_methods.cam_27]
+title = "From groupby aggregation"
+code = """df.groupby('A').agg(total=('B', 'sum')).reset_index()"""
+description = "Creates a DataFrame whose columns are the aggregated (and, after reset_index or with as_index=False, the key) columns."
+tested = true
+supported = true
+
 [column_removal_methods]
 
 [column_removal_methods.crm_1]
@@ -337,15 +358,15 @@ supported = true
 title = "iloc selection"
 code = """df = df.iloc[:, [0, 1]]"""
 description = "Position-based selection that keeps only columns at specified indices."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_10]
 title = "Boolean mask"
 code = """df = df.loc[:, ~df.columns.str.startswith('temp')]"""
 description = "Uses boolean masking to remove columns based on conditions."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_11]
 title = "filter method"
@@ -358,13 +379,20 @@ supported = true
 title = "drop_duplicates"
 code = """df = df.T.drop_duplicates().T"""
 description = "Can indirectly remove columns when applied after transposing."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [column_removal_methods.crm_13]
 title = "reindex"
 code = """df = df.reindex(columns=['A','B'])"""
 description = "Keeps only specified columns and reorders them, removing all others."
+tested = true
+supported = true
+
+[column_removal_methods.crm_14]
+title = "set_index"
+code = """df = df.set_index('A')"""
+description = "Moves the key columns into the index (unless drop=False); missing keys are reported, and reset_index() turns the levels back into columns."
 tested = true
 supported = true
 
@@ -374,8 +402,8 @@ supported = true
 title = "MultiIndex columns"
 code = """df.columns = pd.MultiIndex.from_tuples([('A', 'one'), ('A', 'two'), ('B', 'one')])"""
 description = "Creates complex hierarchical column structures that require special handling."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [edge_cases.ec_2]
 title = "Rename operations"
@@ -409,8 +437,8 @@ supported = true
 title = "JSON normalization"
 code = """pd.json_normalize(data)"""
 description = "Creates columns with nested names from hierarchical data."
-tested = false
-supported = false
+tested = true
+supported = true
 
 [edge_cases.ec_7]
 title = "Pivot operations"
@@ -437,5 +465,47 @@ supported = true
 title = "Column assignment in chain"
 code = """df.assign(B=1).assign(C=lambda x: x['B']*2)"""
 description = "Creates columns that depend on columns created earlier in the same chain."
+tested = true
+supported = true
+
+[edge_cases.ec_11]
+title = "Non-string column labels"
+code = """df = pd.DataFrame({0: [1], 1: [2]})"""
+description = "Integer labels from int keys, positional data or header=None; 0 != '0'."
+tested = true
+supported = true
+
+[edge_cases.ec_12]
+title = "Shape-preserving methods and operators"
+code = """d = df.shift(); d = df * 2; d = df.rolling(3).mean()"""
+description = "Element-wise, cumulative and window results keep the columns (corr/describe/agg a subset)."
+tested = true
+supported = true
+
+[edge_cases.ec_13]
+title = "Column arguments"
+code = """df.explode('A')"""
+description = "Labels passed to explode, duplicated(subset=), value_counts(subset=), to_csv(columns=) or read with df.at[row, 'A'] must be columns."
+tested = true
+supported = true
+
+[edge_cases.ec_14]
+title = "Attribute-style column access"
+code = """df.col.sum()"""
+description = "df.col reads column 'col' unless it's a DataFrame attribute; unknown names raise AttributeError."
+tested = true
+supported = true
+
+[edge_cases.ec_15]
+title = "Frames returned by local functions"
+code = """def load(path): return pd.read_csv(path, usecols=['A'])"""
+description = "Local helpers check known DataFrame arguments, propagate mutations and track returned columns through direct calls and .pipe()."
+tested = true
+supported = true
+
+[edge_cases.ec_16]
+title = "Labels from constants and loops"
+code = """cols = ['A', 'B']; df[cols]; for c in cols: df[c]"""
+description = "Labels held by named lists or strings, or taken by a loop over a literal collection; lists that may change are unknown."
 tested = true
 supported = true

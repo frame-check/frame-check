@@ -1,6 +1,7 @@
 import re
 
 from ..diagnostic import IllegalAccess
+from ..labels import Label, is_label, sorted_labels
 from .expressions import missing_reads, parse_expression
 from .models import (
     DF,
@@ -13,20 +14,20 @@ from .models import (
 )
 
 
-def _column_labels(value: Result) -> set[str] | None:
-    """Resolve a column label argument (`"A"` or `["A", "B"]`) to known names."""
+def _column_labels(value: Result) -> set[Label] | None:
+    """Resolve a column label argument (`"A"`, `0` or `["A", 0]`) to known labels."""
     match value:
-        case str():
+        case _ if is_label(value):
             return {value}
         case list():
-            return {label for label in value if isinstance(label, str)}
+            return {label for label in value if is_label(label)}
         case _:
             return None
 
 
 @DF.register("assign")
 def df_assign(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     if UNPACKED in keywords:
         # assign(**mapping) with a mapping we can't resolve: columns unknown
@@ -35,7 +36,7 @@ def df_assign(
     # Keywords are assigned in order; a callable sees the columns created by
     # the keywords before it, so validate lambda reads against that state.
     returned = set(columns)
-    missing: list[str] = []
+    missing: list[Label] = []
     for name, value in keywords.items():
         if isinstance(value, ColumnLambda):
             missing.extend(
@@ -51,17 +52,19 @@ def df_assign(
 
 @DF.register("insert")
 def df_insert(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     column = idx_or_key(args, keywords, idx=1, key="column")
-    if isinstance(column, str):
-        columns.add(column)
+    if not is_label(column):
+        # A label we can't resolve: the frame gains an unknown column
+        return None, None, None
+    columns.add(column)
     return columns, None, None
 
 
 @DF.register("rename")
 def df_rename(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     inplace = idx_or_key(args, keywords, key="inplace")
 
@@ -84,19 +87,53 @@ def df_rename(
 
     new_columns = set()
     for col in columns:
-        if col in col_mapping and isinstance(col_mapping[col], str):
-            new_columns.add(col_mapping[col])
-        else:
+        if col not in col_mapping:
             new_columns.add(col)
+        elif is_label(new := col_mapping[col]):
+            new_columns.add(new)
+        else:
+            # Renamed to a value we can't resolve (a variable, a float, ...)
+            return (None, None, None) if inplace is True else (columns, None, None)
 
     if inplace is True:
         return new_columns, None, None
     return columns, new_columns, None
 
 
+def _add_affix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result], key: str
+) -> DFFuncResult:
+    """Columns of add_prefix/add_suffix; pandas formats labels, so 0 -> "c0"."""
+    affix = idx_or_key(args, keywords, idx=0, key=key)
+    axis = args[1] if len(args) > 1 else keywords.get("axis")
+    if UNPACKED in keywords or not isinstance(affix, str):
+        return columns, None, None
+    if axis in (0, "index", "rows"):
+        return columns, columns, None
+    if axis not in (None, 1, "columns"):
+        return columns, None, None
+    if key == "prefix":
+        return columns, {f"{affix}{c}" for c in columns}, None
+    return columns, {f"{c}{affix}" for c in columns}, None
+
+
+@DF.register("add_prefix")
+def df_add_prefix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return _add_affix(columns, args, keywords, "prefix")
+
+
+@DF.register("add_suffix")
+def df_add_suffix(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return _add_affix(columns, args, keywords, "suffix")
+
+
 @DF.register("drop")
 def df_drop(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     labels = _column_labels(idx_or_key(args, keywords, key="columns"))
 
@@ -115,7 +152,7 @@ def df_drop(
     error = None
     errors = idx_or_key(args, keywords, key="errors")
     if labels and errors != "ignore" and (missing := labels - columns):
-        error = IllegalAccess(missing=sorted(missing))
+        error = IllegalAccess(missing=sorted_labels(missing))
 
     if inplace is True:
         return new_columns, None, error
@@ -124,11 +161,11 @@ def df_drop(
 
 @DF.register("pop")
 def df_pop(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     # Removes the column in place and returns it as a Series
     column = idx_or_key(args, keywords, idx=0, key="item")
-    if not isinstance(column, str):
+    if not is_label(column):
         return columns, None, None
     if column not in columns:
         return columns, None, IllegalAccess(missing=[column])
@@ -136,28 +173,183 @@ def df_pop(
     return columns, None, None
 
 
-# Methods that return a frame with exactly the same columns (row selection,
-# reordering, value transforms).
-@DF.register("abs")
-@DF.register("bfill")
-@DF.register("clip")
-@DF.register("copy")
-@DF.register("ffill")
-@DF.register("fillna")
-@DF.register("head")
-@DF.register("replace")
-@DF.register("round")
-@DF.register("sample")
-@DF.register("sort_index")
-@DF.register("tail")
+# Methods that return a frame with exactly the same columns, and take no
+# column labels: row selection and reordering, value transforms (element-wise,
+# or along the rows or columns, as in cumsum(axis=1)). Those with inplace=True
+# return None.
+_SAME_COLUMNS_METHODS = frozenset(
+    {
+        # Rows
+        "copy",
+        "head",
+        "tail",
+        "sample",
+        "sort_index",
+        # Values
+        "abs",
+        "round",
+        "clip",
+        "fillna",
+        "ffill",
+        "bfill",
+        "replace",
+        "interpolate",
+        "where",
+        "mask",
+        "map",
+        "applymap",  # removed in pandas 3
+        "convert_dtypes",
+        "infer_objects",
+        "isna",
+        "isnull",
+        "notna",
+        "notnull",
+        "diff",
+        "pct_change",
+        "cumsum",
+        "cumprod",
+        "cummax",
+        "cummin",
+        "rank",
+    }
+)
+
+
 def df_same_columns(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     return _same_columns(columns, args, keywords)
 
 
+for _method in _SAME_COLUMNS_METHODS:
+    DF.register(_method)(df_same_columns)
+
+
+@DF.register("shift")
+def df_shift(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A list of periods gives one column per label and period ("a_1", "a_2")
+    periods = idx_or_key(args, keywords, idx=0, key="periods")
+    if periods is not Unknown and type(periods) is not int:
+        return columns, None, None
+    if periods is Unknown and (args or "periods" in keywords or UNPACKED in keywords):
+        return columns, None, None
+    return columns, columns, None
+
+
+# Flexible arithmetic and comparison methods: df.add(other), df.lt(other)
+_BINARY_METHODS = frozenset(
+    {
+        *("add", "sub", "mul", "div", "truediv", "floordiv", "mod", "pow"),
+        *("radd", "rsub", "rmul", "rdiv", "rtruediv", "rfloordiv", "rmod", "rpow"),
+        *("eq", "ne", "lt", "le", "gt", "ge"),
+    }
+)
+
+
+def binary_op_columns(columns: set[Label], other: Result) -> set[Label] | None:
+    """
+    The columns of an element-wise operation between a frame and `other`.
+
+    A scalar keeps the columns; another frame aligns on the union of both
+    frames' columns. Anything else (a Series, aligned on the columns, a
+    dict, an unknown value) gives unknown columns.
+    """
+    match other:
+        case DF():
+            return columns | other.columns
+        case bool() | int() | float() | str():
+            return set(columns)
+    return None
+
+
+def df_binary_op(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    if UNPACKED in keywords or keywords.get("level") is not None:
+        # Broadcasting across a level of MultiIndex columns
+        return columns, None, None
+    other = idx_or_key(args, keywords, idx=0, key="other")
+    return columns, binary_op_columns(columns, other), None
+
+
+for _method in _BINARY_METHODS:
+    DF.register(_method)(df_binary_op)
+
+
+# Summaries keeping a subset of the columns: the numeric ones (corr, cov,
+# describe by default), or those a reduction supports. The dtypes aren't
+# tracked, so the result keeps the receiver's columns, a superset of the
+# real ones.
+@DF.register("corr")
+@DF.register("cov")
+@DF.register("describe")
+def df_column_summary(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    return columns, columns, None
+
+
+# Aggregations by name reducing a column to a scalar, as in df.agg(["sum",
+# "mean"]). Others, like "cumsum" or a function, may return a Series per
+# column, giving MultiIndex columns.
+_REDUCTION_NAMES = frozenset(
+    {
+        *("sum", "mean", "median", "min", "max", "std", "var", "sem"),
+        *("skew", "kurt", "count", "nunique", "prod", "any", "all"),
+        *("first", "last", "size"),
+    }
+)
+
+
+def _reductions(funcs: Result) -> bool:
+    """Whether `funcs` is a reduction name or a list of reduction names."""
+    if isinstance(funcs, list):
+        return all(isinstance(f, str) and f in _REDUCTION_NAMES for f in funcs)
+    return isinstance(funcs, str) and funcs in _REDUCTION_NAMES
+
+
+@DF.register("agg")
+@DF.register("aggregate")
+def df_agg(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """
+    Handle df.agg(func, axis=0).
+
+    A list of reductions gives a frame with a subset of the columns (those
+    supporting them). With a dict, the keys must be columns (KeyError), and
+    the result is a frame of those columns if some value is a list, a
+    Series otherwise.
+    """
+    if UNPACKED in keywords or args[1:]:
+        return columns, None, None
+    axis = keywords.get("axis", 0)
+    if axis not in (0, "index", "rows"):
+        return columns, None, None
+    func = idx_or_key(args, keywords, idx=0, key="func")
+    if isinstance(func, list):
+        return columns, (columns if _reductions(func) else None), None
+    if not isinstance(func, dict):
+        return columns, None, None
+
+    error = None
+    labels = [key for key in func if is_label(key)]
+    if missing := [label for label in labels if label not in columns]:
+        error = IllegalAccess(missing=sorted_labels(missing))
+    known = len(labels) == len(func)
+    if (
+        known
+        and all(_reductions(value) for value in func.values())
+        and any(isinstance(value, list) for value in func.values())
+    ):
+        return columns, set(labels), error
+    return columns, None, error
+
+
 def _same_columns(
-    columns: set[str],
+    columns: set[Label],
     args: list[Result],
     keywords: dict[str, Result],
     required: Result = Unknown,
@@ -166,7 +358,7 @@ def _same_columns(
     error = None
     labels = _column_labels(required)
     if labels and (missing := labels - columns):
-        error = IllegalAccess(missing=sorted(missing))
+        error = IllegalAccess(missing=sorted_labels(missing))
 
     if idx_or_key(args, keywords, key="inplace") is True:
         return columns, None, error
@@ -194,7 +386,7 @@ def _expression_scope_is_plain(keywords: dict[str, Result]) -> bool:
 
 @DF.register("query")
 def df_query(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     # Keeps the columns; names in the expression must be columns or index levels
     # (`@var` refers to a local variable). Anything we can't analyze is ignored.
@@ -214,7 +406,7 @@ def df_query(
 
 @DF.register("eval")
 def df_eval(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     # Assignments ("C = A * 2") add columns, to a copy or in place; a plain
     # expression evaluates to a Series (or scalar) instead of a frame.
@@ -234,7 +426,7 @@ def df_eval(
         return columns, None, None  # pandas raises; nothing to track
 
     new_columns = set(columns)
-    missing: list[str] = []
+    missing: list[Label] = []
     for line in lines:
         missing.extend(
             name for name in missing_reads(line, new_columns) if name not in missing
@@ -261,7 +453,7 @@ def df_eval(
 
 @DF.register("sort_values")
 def df_sort_values(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     axis = idx_or_key(args, keywords, key="axis")
     if axis == 1 or axis == "columns":
@@ -273,7 +465,7 @@ def df_sort_values(
 
 @DF.register("drop_duplicates")
 def df_drop_duplicates(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     subset = idx_or_key(args, keywords, idx=0, key="subset")
     return _same_columns(columns, args, keywords, required=subset)
@@ -281,7 +473,7 @@ def df_drop_duplicates(
 
 @DF.register("dropna")
 def df_dropna(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     # Rows are dropped by default; dropna(axis=1) may remove columns, but
     # keeping the full set can't produce false positives.
@@ -289,10 +481,61 @@ def df_dropna(
     return _same_columns(columns, args, keywords, required=subset)
 
 
+@DF.register("explode")
+def df_explode(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # The columns to explode must exist (KeyError, even for an index level)
+    column = idx_or_key(args, keywords, idx=0, key="column")
+    return _same_columns(columns, args, keywords, required=column)
+
+
+@DF.register("duplicated")
+def df_duplicated(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A boolean Series; the subset labels must be columns (KeyError)
+    subset = idx_or_key(args, keywords, idx=0, key="subset")
+    _, _, error = _same_columns(columns, args, keywords, required=subset)
+    return columns, None, error
+
+
+@DF.register("value_counts")
+def df_value_counts(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # A Series. The subset is grouped by, like groupby keys: a single label
+    # must be a column or an index level (KeyError). A list isn't checked: one
+    # as long as the frame is used as group labels instead.
+    subset = idx_or_key(args, keywords, idx=0, key="subset")
+    error = None
+    if is_label(subset) and subset not in columns:
+        error = IllegalAccess(missing=[subset])
+    return columns, None, error
+
+
+# Writers whose columns= selects the columns to write: every label must be a
+# column (KeyError). A string is iterated over, so only lists are checked.
+@DF.register("to_csv")
+@DF.register("to_excel")
+@DF.register("to_html")
+@DF.register("to_string")
+def df_writer(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    selected = keywords.get("columns")
+    error = None
+    if isinstance(selected, list):
+        labels = [label for label in selected if is_label(label)]
+        if missing := [label for label in labels if label not in columns]:
+            error = IllegalAccess(missing=list(dict.fromkeys(missing)))
+    return columns, None, error
+
+
 @DF.register("nlargest")
 @DF.register("nsmallest")
 def df_nlargest_nsmallest(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     required = idx_or_key(args, keywords, idx=1, key="columns")
     return _same_columns(columns, args, keywords, required=required)
@@ -300,12 +543,12 @@ def df_nlargest_nsmallest(
 
 @DF.register("astype")
 def df_astype(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     dtype = idx_or_key(args, keywords, idx=0, key="dtype")
     if not isinstance(dtype, dict):
         return _same_columns(columns, args, keywords)
-    required = [k for k in dtype if isinstance(k, str)]
+    required = [k for k in dtype if is_label(k)]
     return _same_columns(columns, args, keywords, required=required)
 
 
@@ -336,11 +579,11 @@ def bind_positional(
 
 
 def merge_columns(
-    left: set[str],
+    left: set[Label],
     left_label: str | None,
     right: Result,
     keywords: dict[str, Result],
-) -> tuple[set[str] | None, IllegalAccess | None]:
+) -> tuple[set[Label] | None, IllegalAccess | None]:
     """
     Compute the columns of `left.merge(right, ...)` (and `pd.merge`).
 
@@ -365,14 +608,14 @@ def merge_columns(
 
     left_index = keywords.get("left_index") is True
     right_index = keywords.get("right_index") is True
-    missing_left: set[str] = set()
-    missing_right: set[str] = set()
+    missing_left: set[Label] = set()
+    missing_right: set[Label] = set()
 
     if left_index != right_index:
         # One-sided index merges have irregular output columns
         return None, None
     if keywords.get("how") == "cross" or left_index:
-        shared: set[str] = set()
+        shared: set[Label] = set()
     elif keywords.get("on") is not None:
         on = _column_labels(keywords["on"])
         if on is None:
@@ -395,15 +638,15 @@ def merge_columns(
     error = None
     if missing_left:
         error = IllegalAccess(
-            missing=sorted(missing_left),
+            missing=sorted_labels(missing_left),
             frame=left_label,
-            available=sorted(left) if left_label is not None else None,
+            available=sorted_labels(left) if left_label is not None else None,
         )
     elif missing_right:
         error = IllegalAccess(
-            missing=sorted(missing_right),
+            missing=sorted_labels(missing_right),
             frame=right.label,
-            available=sorted(right_columns),
+            available=sorted_labels(right_columns),
         )
 
     suffixes = keywords.get("suffixes", list(_DEFAULT_SUFFIXES))
@@ -418,8 +661,9 @@ def merge_columns(
     overlap = (left & right_columns) - shared
     merged = (left - overlap) | (right_columns - overlap)
     for column in overlap:
-        merged.add(column + left_suffix if left_suffix else column)
-        merged.add(column + right_suffix if right_suffix else column)
+        # pandas formats the label, so column 0 becomes "0_x"
+        merged.add(f"{column}{left_suffix}" if left_suffix else column)
+        merged.add(f"{column}{right_suffix}" if right_suffix else column)
 
     indicator = keywords.get("indicator")
     if indicator is True:
@@ -431,7 +675,7 @@ def merge_columns(
 
 @DF.register("merge")
 def df_merge(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     right = idx_or_key(args, keywords, idx=0, key="right")
     params = bind_positional(args[1:], keywords, MERGE_PARAMS)
@@ -439,12 +683,23 @@ def df_merge(
     return columns, merged, error
 
 
+@DF.register("combine_first")
+def df_combine_first(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # The union of both frames' columns (and rows)
+    other = idx_or_key(args, keywords, idx=0, key="other")
+    if not isinstance(other, DF) or UNPACKED in keywords:
+        return columns, None, None
+    return columns, columns | other.columns, None
+
+
 _JOIN_PARAMS = ("on", "how", "lsuffix", "rsuffix", "sort", "validate")
 
 
 @DF.register("join")
 def df_join(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     other = idx_or_key(args, keywords, idx=0, key="other")
     params = bind_positional(args[1:], keywords, _JOIN_PARAMS)
@@ -458,7 +713,7 @@ def df_join(
         if on is None:
             return columns, None, None
         if missing := on - columns:
-            error = IllegalAccess(missing=sorted(missing))
+            error = IllegalAccess(missing=sorted_labels(missing))
 
     match other:
         case DF():
@@ -490,8 +745,8 @@ def df_join(
         return columns, None, error
     joined = (columns - overlap) | (right - overlap)
     for column in overlap:
-        joined.add(column + lsuffix)
-        joined.add(column + rsuffix)
+        joined.add(f"{column}{lsuffix}")
+        joined.add(f"{column}{rsuffix}")
     return columns, joined, error
 
 
@@ -505,39 +760,125 @@ _RESET_INDEX_PARAMS = (
     "names",
 )
 
+# The index names of a frame whose index isn't known to be named
+UNNAMED_INDEX: tuple[Label | None, ...] = (None,)
 
-@DF.register("reset_index")
-def df_reset_index(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+
+def reset_index_columns(
+    columns: set[Label],
+    index: tuple[Label | None, ...],
+    params: dict[str, Result],
+) -> set[Label] | None:
+    """
+    The columns of `df.reset_index(...)`, given the names of its index levels.
+
+    The levels become columns named after them (`names=` renames them); an
+    unnamed level is called "index" (or "level_0" when taken) if it's the
+    only one, else `level_<position>`. None when that can't be known: only
+    some levels are moved (`level=`), unresolved names, or a name that is
+    already a column (ValueError, unless allow_duplicates=True).
+    """
+    if params.get("drop") is True:
+        return set(columns)
+    if UNPACKED in params or params.get("level") is not None:
+        return None
+    names = params.get("names")
+    new: list[Label]
+    if names is None:
+        if len(index) == 1:
+            default = "level_0" if "index" in columns else "index"
+            new = [default if index[0] is None else index[0]]
+        else:
+            new = [f"level_{i}" if n is None else n for i, n in enumerate(index)]
+    elif is_label(names) and len(index) == 1:
+        new = [names]
+    elif (
+        isinstance(names, list)
+        and len(names) == len(index)
+        and all(is_label(n) for n in names)
+    ):
+        new = [n for n in names if is_label(n)]
+    else:
+        return None
+    if params.get("allow_duplicates") is not True and (
+        len(set(new)) < len(new) or columns & set(new)
+    ):
+        # "cannot insert a, already exists" (ValueError)
+        return None
+    return columns | set(new)
+
+
+def reset_index_result(
+    columns: set[Label],
+    index: tuple[Label | None, ...],
+    args: list[Result],
+    keywords: dict[str, Result],
 ) -> DFFuncResult:
+    """`df.reset_index(...)` on a frame whose index levels are named `index`."""
     params = bind_positional(args, keywords, _RESET_INDEX_PARAMS)
     inplace = params.get("inplace") is True
-
-    if params.get("drop") is True:
-        new_columns = columns
-    elif params.get("level") is not None:
-        # Moves some index levels, whose names aren't tracked
+    new_columns = reset_index_columns(columns, index, params)
+    if new_columns is None:
         return (None, None, None) if inplace else (columns, None, None)
-    else:
-        names = params.get("names")
-        if names is None:
-            # The index isn't tracked; a default index becomes "index" (or
-            # "level_0" when taken). A named index's column is typically
-            # still in the tracked columns, since set_index isn't tracked.
-            new_columns = columns | {"level_0" if "index" in columns else "index"}
-        elif isinstance(names, str):
-            new_columns = columns | {names}
-        else:
-            return (None, None, None) if inplace else (columns, None, None)
-
     if inplace:
         return new_columns, None, None
     return columns, new_columns, None
 
 
+@DF.register("reset_index")
+def df_reset_index(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    # The index is assumed unnamed: a default index becomes "index" (or
+    # "level_0" when taken). The checker recomputes the result when the
+    # index names are known, and drops it when the index may be named.
+    return reset_index_result(columns, UNNAMED_INDEX, args, keywords)
+
+
+def set_index_keys(keys: Result) -> tuple[list[Label], bool]:
+    """
+    The column labels among the keys of `df.set_index(keys)`.
+
+    Returns the labels and whether every key is one. Arrays, Series and
+    Index objects (or values that can't be resolved) are keys too, but don't
+    name columns.
+    """
+    if is_label(keys):
+        return [keys], True
+    if isinstance(keys, list):
+        labels = [key for key in keys if is_label(key)]
+        return labels, len(labels) == len(keys)
+    return [], False
+
+
+@DF.register("set_index")
+def df_set_index(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """
+    Handle df.set_index(keys, *, drop=True, append=False, inplace=False).
+
+    Label keys must be columns (KeyError, even for an index level name); they
+    become index levels and are removed from the columns unless drop=False.
+    Unresolved keys may name columns too, so keeping them is a superset.
+    """
+    if UNPACKED in keywords:
+        return columns, None, None
+    labels, _ = set_index_keys(idx_or_key(args, keywords, idx=0, key="keys"))
+    error = None
+    if missing := [label for label in labels if label not in columns]:
+        error = IllegalAccess(missing=list(dict.fromkeys(missing)))
+    new_columns = columns
+    if keywords.get("drop", True) is not False:
+        new_columns = columns - set(labels)
+    if keywords.get("inplace") is True:
+        return new_columns, None, error
+    return columns, new_columns, error
+
+
 @DF.register("reindex")
 def df_reindex(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     # The labels define the columns exactly; unknown ones become NaN columns
     if "columns" in keywords:
@@ -555,9 +896,31 @@ def df_reindex(
     return columns, names, None
 
 
+@DF.register("set_axis")
+def df_set_axis(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    """Handle df.set_axis(labels, *, axis=0): axis=1 replaces the columns."""
+    if "inplace" in keywords or UNPACKED in keywords:
+        # pandas < 2 could set the axis in place
+        return None, None, None
+    axis = keywords.get("axis", 0)
+    if axis in (0, "index", "rows"):
+        return columns, columns, None
+    labels = idx_or_key(args, keywords, idx=0, key="labels")
+    if (
+        axis in (1, "columns")
+        and isinstance(labels, list)
+        and all(is_label(label) for label in labels)
+    ):
+        return columns, {label for label in labels if is_label(label)}, None
+    # Unresolved labels, or tuples making MultiIndex columns
+    return columns, None, None
+
+
 @DF.register("filter")
 def df_filter(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     params = bind_positional(args, keywords, ("items", "like", "regex", "axis"))
     axis = params.get("axis")
@@ -573,27 +936,27 @@ def df_filter(
         names = _column_labels(items)
         return columns, (columns & names if names is not None else None), None
     if isinstance(like := params.get("like"), str):
-        return columns, {c for c in columns if like in c}, None
+        return columns, {c for c in columns if like in str(c)}, None
     if isinstance(regex := params.get("regex"), str):
         try:
             pattern = re.compile(regex)
         except re.error:
             return columns, None, None
-        return columns, {c for c in columns if pattern.search(c)}, None
+        return columns, {c for c in columns if pattern.search(str(c))}, None
     return columns, None, None
 
 
 @DF.register("groupby")
 def df_groupby(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
-    # Returns a GroupBy, not a frame. A string key must be a column
+    # Returns a GroupBy, not a frame. A single label key must be a column
     # (KeyError). A list isn't checked: one as long as the frame is used as
     # group labels, and the row count isn't known. Series, functions and
     # level= aren't checked either.
     by = idx_or_key(args, keywords, idx=0, key="by")
     error = None
-    if isinstance(by, str) and keywords.get("level") is None and by not in columns:
+    if is_label(by) and keywords.get("level") is None and by not in columns:
         error = IllegalAccess(missing=[by])
     return columns, None, error
 
@@ -609,31 +972,31 @@ MELT_PARAMS = (
 )
 
 
-def _label_list(value: Result) -> tuple[list[str], bool]:
+def _label_list(value: Result) -> tuple[list[Label], bool]:
     """
-    Resolve a label-list argument (`None`, `"A"` or `["A", "B"]`).
+    Resolve a label-list argument (`None`, `"A"`, `0` or `["A", "B"]`).
 
-    Returns the string labels and whether every label was resolved. A label
-    that isn't a string (an int, a variable we can't resolve, a tuple key)
-    makes the list incomplete.
+    Returns the labels and whether every label was resolved. A value that
+    isn't a label (a variable we can't resolve, a float, a tuple key) makes
+    the list incomplete.
     """
     match value:
         case None:
             return [], True
-        case str():
+        case _ if is_label(value):
             return [value], True
         case list():
-            labels = [v for v in value if isinstance(v, str)]
+            labels = [v for v in value if is_label(v)]
             return labels, len(labels) == len(value)
         case _:
             return [], False
 
 
 def melt_columns(
-    columns: set[str],
+    columns: set[Label],
     label: str | None,
     keywords: dict[str, Result],
-) -> tuple[set[str] | None, IllegalAccess | None]:
+) -> tuple[set[Label] | None, IllegalAccess | None]:
     """
     Compute the columns of `df.melt(...)` (and `pd.melt`).
 
@@ -666,7 +1029,7 @@ def melt_columns(
         error = IllegalAccess(
             missing=missing,
             frame=label,
-            available=sorted(columns) if label is not None else None,
+            available=sorted_labels(columns) if label is not None else None,
         )
 
     # The default variable name is the name of the columns axis ("variable"
@@ -687,7 +1050,7 @@ def melt_columns(
 
 @DF.register("melt")
 def df_melt(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     params = bind_positional(args, keywords, MELT_PARAMS)
     melted, error = melt_columns(columns, None, params)
@@ -695,7 +1058,7 @@ def df_melt(
 
 
 def reshape_error(
-    columns: set[str], label: str | None, labels: list[str]
+    columns: set[Label], label: str | None, labels: list[Label]
 ) -> IllegalAccess | None:
     """Report the `labels` missing from `columns` (a KeyError at runtime)."""
     missing = list(dict.fromkeys(c for c in labels if c not in columns))
@@ -709,12 +1072,12 @@ def reshape_error(
 
 
 def pivot_error(
-    columns: set[str], label: str | None, keywords: dict[str, Result]
+    columns: set[Label], label: str | None, keywords: dict[str, Result]
 ) -> IllegalAccess | None:
     """
     Validate the labels of `df.pivot(index=, columns=, values=)`.
 
-    A string or a list of strings in any of them must be a column: unlike
+    A label or a list of labels in any of them must be a column: unlike
     pivot_table, an index level name isn't accepted.
     """
     if UNPACKED in keywords:
@@ -732,13 +1095,13 @@ PIVOT_TABLE_PARAMS = ("values", "index", "columns")
 
 
 def pivot_table_error(
-    columns: set[str], label: str | None, keywords: dict[str, Result]
+    columns: set[Label], label: str | None, keywords: dict[str, Result]
 ) -> IllegalAccess | None:
     """
     Validate the labels of `df.pivot_table(values=, index=, columns=)`.
 
-    `values` and `index` take a string or a list of strings that must be
-    columns, and so does a string `columns`. An unknown label in a list
+    `values` and `index` take a label or a list of labels that must be
+    columns, and so does a single label `columns`. An unknown label in a list
     `columns` raises a KeyError too, but the list is conservatively left
     unchecked. (pandas groups by `index + columns`, and when that key list
     is exactly as long as the frame and not all of its labels are columns,
@@ -751,7 +1114,7 @@ def pivot_table_error(
         return None
     labels = [
         *_label_list(keywords.get("index"))[0],
-        *(c for c in [keywords.get("columns")] if isinstance(c, str)),
+        *(c for c in [keywords.get("columns")] if is_label(c)),
         *_label_list(keywords.get("values"))[0],
     ]
     return reshape_error(columns, label, labels)
@@ -763,14 +1126,14 @@ def pivot_table_error(
 
 @DF.register("pivot")
 def df_pivot(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     return columns, None, pivot_error(columns, None, keywords)
 
 
 @DF.register("pivot_table")
 def df_pivot_table(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     params = bind_positional(args, keywords, PIVOT_TABLE_PARAMS)
     return columns, None, pivot_table_error(columns, None, params)
@@ -782,6 +1145,6 @@ def df_pivot_table(
 @DF.register("unstack")
 @DF.register("transpose")
 def df_unknown_columns(
-    columns: set[str], args: list[Result], keywords: dict[str, Result]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     return columns, None, None

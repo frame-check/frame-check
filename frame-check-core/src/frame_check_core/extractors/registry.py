@@ -19,6 +19,7 @@ from frame_check_core.refs import ColumnRef
 ExtractorFunc = Callable[[ast.expr], list[ColumnRef] | None]
 
 # Import all extractors
+from .attribute import extract_attribute_ref
 from .binop import extract_column_refs_from_binop
 from .column import extract_column_ref
 
@@ -26,6 +27,7 @@ from .column import extract_column_ref
 EXTRACTORS: list[ExtractorFunc] = [
     extract_column_ref,  # df['col'] and df[['a', 'b']] - most common
     extract_column_refs_from_binop,  # df['A'] + df['B'] - binary operations
+    extract_attribute_ref,  # df.col - attribute access
 ]
 
 
@@ -83,6 +85,6 @@ class Extractor:
         Example:
             >>> extractors = Extractor.get_registered()
             >>> len(extractors)
-            2
+            3
         """
         return EXTRACTORS.copy()

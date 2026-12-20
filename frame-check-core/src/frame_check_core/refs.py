@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 from typing_extensions import TypeIs
 
+from frame_check_core.labels import Label
+
 
 def is_name(node: ast.expr) -> TypeIs[ast.Name]:
     """
@@ -129,12 +131,14 @@ class ColumnRef:
     Represents a DataFrame column reference extracted from AST.
 
     A column reference captures patterns like `df['col']` or `df[['a', 'b']]`
-    where one or more columns are accessed.
+    where one or more columns are accessed, or `df.col` (attribute access).
 
     Attributes:
-        node: The original `ast.Subscript` node for location tracking.
+        node: The original `ast.Subscript` (or `ast.Attribute`) node for
+            location tracking.
         df_name: The name of the DataFrame variable (e.g., 'df').
-        col_names: List of column names being accessed (e.g., ['A'] or ['a', 'b']).
+        col_names: List of column labels being accessed (e.g., ['A'], ['a', 'b']
+            or [0]).
 
     Example:
         For the expression `df['amount']`:
@@ -148,6 +152,6 @@ class ColumnRef:
         - `col_names`: ["a", "b"]
     """
 
-    node: ast.Subscript
+    node: ast.Subscript | ast.Attribute
     df_name: str
-    col_names: list[str]
+    col_names: list[Label]
