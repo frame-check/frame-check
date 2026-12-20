@@ -499,7 +499,7 @@ supported = true
 [edge_cases.ec_15]
 title = "Frames returned by local functions"
 code = """def load(path): return pd.read_csv(path, usecols=['A'])"""
-description = "Calls of functions defined in the module return the frame their body builds, when it doesn't depend on parameters or enclosing state."
+description = "Local helpers check known DataFrame arguments, propagate mutations and track returned columns through direct calls and .pipe()."
 tested = true
 supported = true
 

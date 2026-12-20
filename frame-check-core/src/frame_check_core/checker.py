@@ -40,6 +40,7 @@ from typing import Any, Self
 
 from frame_check_core import diagnostic
 from frame_check_core.attributes import may_be_column
+from frame_check_core.call_binding import bind_arguments
 from frame_check_core.diagnostic.region import CodeRegion
 from frame_check_core.extractors import extract, extract_single_column_ref
 
@@ -257,6 +258,13 @@ def _collect_target_names(target: ast.expr, names: set[str]) -> None:
                 _collect_target_names(elt, names)
         case ast.Starred(value=value):
             _collect_target_names(value, names)
+
+
+@dataclass(slots=True)
+class _CallBudget:
+    """Shared across the call tree to bound branching recursion."""
+
+    remaining: int = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -1705,6 +1713,18 @@ class Checker(ast.NodeVisitor):
         # the name they are bound to in the current scope (see
         # _visit_function)
         self._functions: dict[str, _Returned] = {}
+        self._helpers: dict[str, ast.FunctionDef] = {}
+        # Pure, single-frame transformations can reuse a summary across
+        # expressions. The per-expression cache also covers impure calls.
+        self._summaries: dict[tuple[ast.FunctionDef, _Returned], _Returned] = {}
+        self._eligible: dict[ast.FunctionDef, bool] = {}
+        self._active: tuple[ast.FunctionDef, ...] = ()
+        self._budget = _CallBudget()
+        self._calls: dict[int, _Returned | None] = {}
+        self._call_alias: dict[int, str] = {}
+        self._inputs: set[str] = set()
+        self._effects: list[dict[str, _Returned | None]] = []
+        self._returned_aliases: list[str | None] = []
         # The frames returned so far by the function being visited (None
         # for an unknown value), or None outside a function whose result
         # is inferred
@@ -1927,6 +1947,196 @@ class Checker(ast.NodeVisitor):
         self._functions.pop(node.name, None)
         self.generic_visit(node)
 
+    def _call_helper(self, call: ast.Call) -> _Returned | None:
+        """Analyze a local helper once per expression in this invocation."""
+        key = id(call)
+        if key in self._calls:
+            return self._calls[key]
+        receiver: ast.expr | None = None
+        match call:
+            case ast.Call(func=ast.Name(id=name)):
+                pass
+            case ast.Call(
+                func=ast.Attribute(value=receiver, attr="pipe"),
+                args=[ast.Name(id=name), *_],
+            ):
+                pass
+            case _:
+                return None
+        fn = self._helpers.get(name)
+        if fn is None or name not in self._module_names()[0]:
+            return None
+        if fn not in self._eligible:
+            self._eligible[fn] = not any(
+                isinstance(n, (ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal))
+                or isinstance(n, (ast.Try, ast.TryStar))
+                and n.finalbody
+                for n in _scope_nodes(fn.body)
+            )
+        if not self._eligible[fn]:
+            return None
+        self._calls[key] = None
+        args = bind_arguments(fn, call, receiver)
+        if args is None:
+            return None
+        frames = {}
+        sources = {}
+        for param, arg in args.items():
+            if not self._is_frame_root(_root_name(arg)):
+                continue
+            if (frame := self._eval_frame(arg)) is None:
+                continue
+            source = (
+                arg.id if isinstance(arg, ast.Name) else self._call_alias.get(id(arg))
+            )
+            if source in self._quiet:
+                return None
+            if source is not None and source in self.dfs:
+                sources[param] = source
+            frames[param] = _Returned(
+                frozenset(frame[1]),
+                self._index_may_be_named(arg),
+                self._columns_may_be_named(arg),
+                self._known_index(arg),
+            )
+        if not frames or (receiver is not None and next(iter(args)) not in frames):
+            return None
+        cache_key = None
+        if len(args) == 1 and len(fn.body) == 1 and isinstance(fn.body[0], ast.Return):
+            cache_key = (fn, next(iter(frames.values())))
+            if cache_key in self._summaries:
+                self._calls[key] = self._summaries[cache_key]
+                return self._calls[key]
+        if fn in self._active or len(self._active) >= 12 or self._budget.remaining <= 0:
+            # Unknown effects: don't keep stale columns on escaping arguments.
+            for source in sources.values():
+                self._untrack(source)
+            return None
+
+        self._budget.remaining -= 1
+        child = Checker()
+        child._budget = self._budget
+        child._eligible = self._eligible
+        child._active = (*self._active, fn)
+        child._module = self._module
+        child._module_name_sets = self._module_name_sets
+        child._dynamic_attributes = self._dynamic_attributes
+        local = _function_locals(fn)
+        child._scopes = [(fn, local)]
+        child._bound = self._bound | local
+        child._helpers = {n: f for n, f in self._helpers.items() if n not in local}
+        child._functions = {n: r for n, r in self._functions.items() if n not in local}
+        child.pandas_aliases = self.pandas_aliases - local
+        child.pandas_names = {
+            n: v for n, v in self.pandas_names.items() if n not in local
+        }
+        child._returns = []
+        # Hidden aliases retain the original arguments even when the body
+        # rebinds its parameters. Equal objects passed twice share a tracker.
+        owners: dict[int, str] = {}
+        for param, arg in args.items():
+            if param not in frames:
+                child.definitions[param] = get_result(arg, self.definitions)
+                continue
+            schema = frames[param]
+            if param in sources:
+                owner = owners.setdefault(id(self.dfs[sources[param]]), param)
+                if owner != param:
+                    child._bind_alias(param, owner)
+                    continue
+            tracker = Tracker.new_with_columns(param, list(schema.columns))
+            tracker.index = schema.index
+            child.dfs[param] = tracker
+            if schema.named_index:
+                child._named_index.add(param)
+            if schema.named_columns:
+                child._named_columns.add(param)
+            if param in sources:
+                child._bind_alias("@" + param, param)
+                child._inputs.add("@" + param)
+
+        for stmt in fn.body:
+            child.visit(stmt)
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                break
+        for diag in child.diagnostics:
+            if diag not in self.diagnostics:
+                self.diagnostics.append(diag)
+        exits = _always_exits(fn.body)
+        if not exits:
+            child._record_exit(None)
+        for anchor in child._inputs:
+            source = sources[anchor[1:]]
+            effect = _merge_returns([state[anchor] for state in child._effects])
+            if effect is None:
+                self._untrack(source)
+            elif source in self.dfs:
+                original = self.dfs[source]
+                original.set_columns(set(effect.columns))
+                original.index = effect.index
+                for alias in [source, *self._aliases(source)]:
+                    for flags, named in (
+                        (self._named_index, effect.named_index),
+                        (self._named_columns, effect.named_columns),
+                    ):
+                        if named:
+                            flags.add(alias)
+                        else:
+                            flags.discard(alias)
+        result = _merge_returns(child._returns) if exits else None
+        if result is not None and child._returned_aliases:
+            aliases = set(child._returned_aliases)
+            if len(aliases) == 1 and (anchor_name := aliases.pop()) is not None:
+                self._call_alias[key] = sources[anchor_name[1:]]
+        # Cache only receiver-method chains with no external references.
+        # Calls into other helpers may mutate inputs or depend on scope.
+        if (
+            cache_key is not None
+            and result is not None
+            and not child.diagnostics
+            and key not in self._call_alias
+            and isinstance(fn.body[0], ast.Return)
+            and not isinstance(fn.body[0].value, ast.Name)
+            and all(
+                (not isinstance(n, ast.Name) or n.id in frames)
+                and (
+                    not isinstance(n, ast.Call)
+                    or isinstance(n.func, ast.Attribute)
+                    and n.func.attr in _INDEX_PRESERVING_METHODS
+                )
+                for n in ast.walk(fn.body[0])
+            )
+        ):
+            self._summaries[cache_key] = result
+        self._calls[key] = result
+        return result
+
+    def _record_exit(self, value: ast.expr | None) -> None:
+        """Snapshot in-place effects before the visitor moves to another path."""
+        if not self._inputs:
+            return
+        state: dict[str, _Returned | None] = {}
+        alias = None
+        for name in self._inputs:
+            tracker = self.dfs.get(name)
+            state[name] = None
+            if tracker is not None:
+                state[name] = _Returned(
+                    frozenset(tracker.columns),
+                    name in self._named_index,
+                    name in self._named_columns,
+                    tracker.index,
+                )
+                returned_name = (
+                    value.id
+                    if isinstance(value, ast.Name)
+                    else self._call_alias.get(id(value))
+                )
+                if returned_name is not None and self.dfs.get(returned_name) is tracker:
+                    alias = name
+        self._effects.append(state)
+        self._returned_aliases.append(alias)
+
     def visit_Return(self, node: ast.Return) -> None:
         """Record the frame returned, for the function's result."""
         self.generic_visit(node)
@@ -1950,6 +2160,8 @@ class Checker(ast.NodeVisitor):
                 self._known_index(value),
             )
         self._returns.append(returned)
+        if self._active and self._scopes[-1][0] is self._active[-1]:
+            self._record_exit(value)
 
     def _forget_mutated(self, expr: ast.expr) -> None:
         """
@@ -2059,6 +2271,14 @@ class Checker(ast.NodeVisitor):
         finally:
             self._returns, self._direct = saved_returns, saved_direct
 
+        if (
+            isinstance(node, ast.FunctionDef)
+            and not node.decorator_list
+            and id(node) in self._direct
+            and len(self._scopes) == 1
+            and (node.args.args or node.args.posonlyargs or node.args.kwonlyargs)
+        ):
+            self._helpers[node.name] = node
         result = None if returns is None else _merge_returns(returns)
         if (
             result is not None
@@ -2076,11 +2296,10 @@ class Checker(ast.NodeVisitor):
         """
         Whether the frame a function returns may be inferred from its body.
 
-        Calls of a function defined in the module, `d = mk()`, get the frame
+        As a fallback when call-site analysis is unavailable, calls get the frame
         it returns, when that is known whatever the call. The body is
         analysed once, at the definition, with the parameters unknown, so a
-        result built from them (`return df.assign(x=1)` for a parameter
-        `df`) is unknown, whatever the arguments of a call.
+        result built from them requires a separate call-site analysis.
 
         Only plain functions defined unconditionally, directly in a module
         or function body, qualify: not decorated (the decorator may replace
@@ -2109,7 +2328,7 @@ class Checker(ast.NodeVisitor):
         returned.
 
         The body runs when the function is called, not when it is defined,
-        and the checker doesn't re-analyse it at each call. So a result
+        and the fallback summary is shared across calls. So a result
         must not depend on anything of the enclosing scope that may change
         in between: frames (`return base.copy()` or a frame merged with
         one: `base` may gain or lose columns before the call), and values
@@ -2442,6 +2661,7 @@ class Checker(ast.NodeVisitor):
             name in self.dfs
             or name in self.pandas_aliases
             or name in self.pandas_names
+            or name in self._helpers
             or name in self._functions
         )
 
@@ -2741,6 +2961,8 @@ class Checker(ast.NodeVisitor):
                 if frame is None:
                     return None
                 return f"{frame[0]}.{window[1]}(...).{method_name}(...)", frame[1]
+            case ast.Call() if (summary := self._call_helper(expr)) is not None:
+                return f"{_root_name(expr)}(...)", set(summary.columns)
             case ast.Call(func=ast.Name(id=name)) if name in self._functions:
                 # mk(...), a function defined in the module
                 return f"{name}(...)", set(self._functions[name].columns)
@@ -3113,6 +3335,8 @@ class Checker(ast.NodeVisitor):
                 return UNNAMED_INDEX
             case ast.NamedExpr(value=value):
                 return self._known_index(value)
+            case ast.Call() if (summary := self._call_helper(expr)) is not None:
+                return summary.index
             case ast.Call(func=ast.Name(id=name)) if name in self._functions:
                 # mk(...), a function defined in the module
                 return self._functions[name].index
@@ -3177,6 +3401,8 @@ class Checker(ast.NodeVisitor):
                     return self._pandas_call_may_name_index(
                         pandas_function[1], args, keywords
                     )
+                case ast.Call() if (summary := self._call_helper(expr)) is not None:
+                    return summary.named_index
                 case ast.Call(func=ast.Name(id=name)) if name in self._functions:
                     return self._functions[name].named_index
                 case ast.Call(
@@ -3335,6 +3561,8 @@ class Checker(ast.NodeVisitor):
                     ):
                         return True
                     return self._any_frame(args, keywords, self._columns_may_be_named)
+                case ast.Call() if (summary := self._call_helper(expr)) is not None:
+                    return summary.named_columns
                 case ast.Call(func=ast.Name(id=name)) if name in self._functions:
                     return self._functions[name].named_columns
                 case ast.Call(
@@ -3428,6 +3656,8 @@ class Checker(ast.NodeVisitor):
             case _:
                 return False
 
+        if method_name == "pipe" and self._helpers:
+            return False
         if (grouped := self._eval_grouped(call)) is not None:
             # A GroupBy, or an aggregation (only frames are bound)
             if target is not None:
@@ -3496,6 +3726,19 @@ class Checker(ast.NodeVisitor):
         Args:
             node: The call AST node.
         """
+        if self._helpers and (
+            isinstance(node.func, ast.Name)
+            and node.func.id in self._helpers
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "pipe"
+        ):
+            # Python evaluates the receiver and arguments before the body
+            # can mutate any frame referenced by those expressions.
+            if isinstance(node.func, ast.Attribute):
+                self._skip_subscripts.add(id(node.func))
+            self.generic_visit(node)
+            self._call_helper(node)
+            return
         if (
             isinstance(node.func, ast.Attribute)
             and id(node) not in self._evaluated_calls
@@ -4039,6 +4282,8 @@ class Checker(ast.NodeVisitor):
                 del self.diagnostics[mark:]
                 for key in node_ids:
                     self._frames.pop(key, None)
+                    self._calls.pop(key, None)
+                    self._call_alias.pop(key, None)
                     self._grouped.pop(key, None)
                     self._evaluated_calls.discard(key)
                     self._skip_subscripts.discard(key)
@@ -4163,6 +4408,8 @@ class Checker(ast.NodeVisitor):
             for child in ast.walk(stmt):
                 key = id(child)
                 self._frames.pop(key, None)
+                self._calls.pop(key, None)
+                self._call_alias.pop(key, None)
                 self._grouped.pop(key, None)
                 self._evaluated_calls.discard(key)
                 self._skip_subscripts.discard(key)
@@ -4486,6 +4733,13 @@ class Checker(ast.NodeVisitor):
         # An alias: df2 = df is the same object as df
         if isinstance(value, ast.Name) and value.id in self.dfs:
             self._bind_alias(var_name, value.id)
+            return
+
+        if (summary := self._calls.get(id(value))) is not None:
+            if (source := self._call_alias.get(id(value))) is not None:
+                self._bind_alias(var_name, source)
+            else:
+                self._bind_frame(var_name, value, summary.columns)
             return
 
         # DataFrame creation: df = pd.read_csv(...)

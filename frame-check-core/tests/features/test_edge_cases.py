@@ -669,7 +669,7 @@ df['D']
 
 @pytest.mark.support(code="#EC-15")
 def test_ec_15_function_return_from_parameter():
-    """A result built from a parameter is unknown, whatever the argument"""
+    """A parameter inherits the schema of a known argument"""
     code = """
 import pandas as pd
 def clean(df):
@@ -678,8 +678,9 @@ df = clean(pd.DataFrame({'A': [1]}))
 df['D']
 """
     fc = Checker.check(code)
-    assert "df" not in fc.dfs
-    assert fc.diagnostics == []
+    assert set(fc.dfs["df"].columns) == {"A"}
+    assert len(fc.diagnostics) == 1
+    assert fc.diagnostics[0].message.startswith("Column 'D' does not exist")
 
 
 # --- EC-16: Labels from named constants and loops ---
