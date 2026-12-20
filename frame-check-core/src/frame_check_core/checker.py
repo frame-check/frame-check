@@ -49,6 +49,8 @@ from frame_check_core.handlers import groupby
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
 from frame_check_core.handlers.dataframe import (
     UNNAMED_INDEX,
+    df_drop,
+    drop_labels,
     reset_index_result,
     set_index_keys,
 )
@@ -1333,19 +1335,19 @@ def _row_mask(key: ast.expr) -> bool:
     Keys computed from the frame's columns (`df[df.columns != "a"]`) aren't
     row masks.
     """
-    if any(
-        isinstance(child, ast.Attribute) and child.attr == "columns"
-        for child in ast.walk(key)
-    ):
-        return False
     match key:
         case ast.Slice() | ast.Compare() | ast.UnaryOp(op=ast.Invert()):
-            return True
+            pass
         case ast.BinOp(op=ast.BitAnd() | ast.BitOr() | ast.BitXor()):
-            return True
-        case ast.Call(func=ast.Attribute(attr=method)):
-            return method in _MASK_PREDICATES
-    return False
+            pass
+        case ast.Call(func=ast.Attribute(attr=method)) if method in _MASK_PREDICATES:
+            pass
+        case _:
+            return False
+    return not any(
+        isinstance(child, ast.Attribute) and child.attr == "columns"
+        for child in ast.walk(key)
+    )
 
 
 # Methods giving a boolean mask, as in df[df["a"].isin([1, 2])]
@@ -1864,7 +1866,13 @@ class Checker(ast.NodeVisitor):
             visit(node.value)
             return
         if isinstance(node, ast.Call):
-            visit(node.func)
+            # A method name is never a column read. Walk its receiver
+            # directly, preserving the mutation check in visit_Attribute.
+            if isinstance(node.func, ast.Attribute):
+                self._forget_mutated(node.func.value)
+                visit(node.func.value)
+            else:
+                visit(node.func)
             for arg in node.args:
                 visit(arg)
             for keyword in node.keywords:
@@ -2907,6 +2915,8 @@ class Checker(ast.NodeVisitor):
             The (original, updated, returned) frames, or None if the method
             has no registered handler.
         """
+        if method_name not in DF.func_registry:
+            return None
         method = DF(columns).get_method(method_name)
         if method is None:
             return None
@@ -3791,9 +3801,31 @@ class Checker(ast.NodeVisitor):
                 return False
             label, columns = frame
 
+        # For df = df.drop(...), update only the removed keys. Materializing
+        # and diffing two complete schemas per step is quadratic on wide frames.
+        if (
+            tracker is not None
+            and target == label
+            and DF.func_registry.get(method_name) is df_drop
+            and all(
+                kw.arg in ("columns", "labels", "axis", "errors")
+                for kw in call.keywords
+            )
+        ):
+            args, kwargs = parse_args(call.args, call.keywords, self.definitions)
+            removed = drop_labels(args, kwargs)
+            if removed and all(col in tracker.columns for col in removed):
+                self._unshare(label).drop_known(removed)
+                return True
+
         # The index names after an in-place call (e.g. set_index("a",
         # inplace=True)), computed from the frame before it
-        index = self._known_index(call) if tracker is not None else None
+        inplace = _keyword(call, "inplace")
+        index = (
+            self._known_index(call)
+            if tracker is not None and inplace is not None
+            else None
+        )
         result = self._call_method(label, columns, call, method_name)
         if result is None:
             return False
@@ -3805,7 +3837,6 @@ class Checker(ast.NodeVisitor):
                 self._untrack(label)
             elif updated_df.columns != original_df.columns:
                 tracker.set_columns(updated_df.columns)
-            inplace = _keyword(call, "inplace")
             if updated_df is not None and not (
                 inplace is None
                 or (isinstance(inplace, ast.Constant) and inplace.value is False)
@@ -3843,10 +3874,19 @@ class Checker(ast.NodeVisitor):
         ):
             # Python evaluates the receiver and arguments before the body
             # can mutate any frame referenced by those expressions.
-            if isinstance(node.func, ast.Attribute):
-                self._skip_subscripts.add(id(node.func))
             self.generic_visit(node)
             self._call_helper(node)
+            return
+        # A scalar selection on a named frame produces a Series. Visiting
+        # its children checks the label. An enclosing chain can still ask
+        # _eval_grouped for the result of e.g. value_counts().
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Subscript)
+            and isinstance(node.func.value.value, ast.Name)
+            and isinstance(node.func.value.slice, ast.Constant)
+        ):
+            self.generic_visit(node)
             return
         if (
             isinstance(node.func, ast.Attribute)
@@ -3856,9 +3896,6 @@ class Checker(ast.NodeVisitor):
             # Only chains rooted at a tracked frame or pandas can produce a
             # frame; skipping the rest is cheap (np.where(...), s.str.lower())
             self._eval_frame(node)
-        if isinstance(node.func, ast.Attribute):
-            # df.method(): not a column read (see _check_attribute_read)
-            self._skip_subscripts.add(id(node.func))
         self.generic_visit(node)
 
     def _apply_unpacked_column_assignment(self, target: ast.Tuple | ast.List) -> None:
@@ -4754,7 +4791,21 @@ class Checker(ast.NodeVisitor):
 
     def _assign_column(self, node: ast.Assign) -> None:
         """Track a single column target or fall back to ordinary traversal."""
-        target_ref = extract_single_column_ref(node.targets[0])
+        target = node.targets[0]
+        read_refs = extract(node.value)
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and (key := literal_label(target.slice)) is not None
+            and (dest := self.dfs.get(target.value.id)) is not None
+            and read_refs is None
+        ):
+            # No dependency expression. A literal target contains no reads.
+            dest.try_add(key)
+            self._forget_mutated(target.value)
+            self.visit(node.value)
+            return
+        target_ref = extract_single_column_ref(target)
         if target_ref is None:
             self.generic_visit(node)
             self._apply_dynamic_column_assignment(node.targets[0])
@@ -4769,7 +4820,6 @@ class Checker(ast.NodeVisitor):
 
         tracker = self.dfs[target_ref.df_name]
 
-        read_refs = extract(node.value)
         if read_refs is not None and not all(
             isinstance(ref.node, ast.Subscript)
             or (ref.df_name in self.dfs and self._may_read_column(ref.node))
@@ -4848,8 +4898,22 @@ class Checker(ast.NodeVisitor):
         df.drop(columns="a").fillna(df["a"].mean())`, `df["a"]` exists.
         """
         var_name = target.id
-        definition = get_result(value, self.definitions)
-        self.visit(value)
+        # _try_dataframe_method below binds this result and applies the
+        # method's effects. Visiting the outer call normally would run the
+        # handler twice. Still visit nested expressions in evaluation order.
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id in self.dfs
+            and value.func.attr in DF.func_registry
+            and value.func.attr != "groupby"
+        ):
+            definition: Result = Unknown
+            self.generic_visit(value)
+        else:
+            definition = get_result(value, self.definitions)
+            self.visit(value)
         self.visit(target)
 
         # An alias: df2 = df is the same object as df

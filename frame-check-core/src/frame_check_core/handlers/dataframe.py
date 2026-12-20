@@ -131,10 +131,8 @@ def df_add_suffix(
     return _add_affix(columns, args, keywords, "suffix")
 
 
-@DF.register("drop")
-def df_drop(
-    columns: set[Label], args: list[Result], keywords: dict[str, Result]
-) -> DFFuncResult:
+def drop_labels(args: list[Result], keywords: dict[str, Result]) -> set[Label] | None:
+    """Resolve the column labels removed by either form of drop."""
     labels = _column_labels(idx_or_key(args, keywords, key="columns"))
 
     # Labels+axis form: df.drop(["a"], axis=1) / axis="columns"
@@ -143,6 +141,14 @@ def df_drop(
         if axis == 1 or axis == "columns":
             labels = _column_labels(idx_or_key(args, keywords, idx=0, key="labels"))
 
+    return labels
+
+
+@DF.register("drop")
+def df_drop(
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
+) -> DFFuncResult:
+    labels = drop_labels(args, keywords)
     inplace = idx_or_key(args, keywords, key="inplace")
 
     # Unresolvable labels (or index-only drop) leave columns untouched

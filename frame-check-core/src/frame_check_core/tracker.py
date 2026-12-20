@@ -14,7 +14,7 @@ class Tracker[M: Strict | Relaxed]:
     In 'relaxed' mode: Missing dependencies are auto-created, never returns errors.
     """
 
-    __slots__ = ("_is_strict", "columns", "id_", "index", "mode", "order")
+    __slots__ = ("_is_strict", "_order", "columns", "id_", "index", "mode")
 
     def __init__(self, id_: str, mode: M = "strict") -> None:  # type: ignore[assignment]
         self.id_ = id_
@@ -23,9 +23,30 @@ class Tracker[M: Strict | Relaxed]:
         # known exactly, e.g. ("a",) after set_index("a"); None if not known
         self.index: tuple[Label | None, ...] | None = None
         # Dict iteration order is incidental: handlers often supply sets.
-        self.order: tuple[Label, ...] | None = None
+        self._order: tuple[Label, ...] | None = None
         self.mode = mode
         self._is_strict = mode == "strict"
+
+    @property
+    def order(self) -> tuple[Label, ...] | None:
+        """Materialize surviving labels only when order is requested.
+
+        Removing keys preserves relative order. Additions and arbitrary
+        replacements invalidate the snapshot, so only deletions can have
+        changed its length while it remains known.
+        """
+        if self._order is not None and len(self.columns) != len(self._order):
+            self._order = tuple(key for key in self._order if key in self.columns)
+        return self._order
+
+    @order.setter
+    def order(self, value: tuple[Label, ...] | None) -> None:
+        self._order = value
+
+    def drop_known(self, labels: set[Label]) -> None:
+        """Remove validated labels without rebuilding unaffected columns."""
+        for label in labels:
+            del self.columns[label]
 
     @overload
     def try_get(
@@ -59,6 +80,7 @@ class Tracker[M: Strict | Relaxed]:
             return column
 
         # Relaxed mode: auto-create the column
+        self.order = None
         columns[column] = set()
         return None
 
@@ -136,6 +158,7 @@ class Tracker[M: Strict | Relaxed]:
         # Relaxed mode: auto-create any missing dependencies
         for dep in dependencies:
             if dep not in columns:
+                self.order = None
                 columns[dep] = set()
 
         # All dependencies are valid (or were created), add them
@@ -165,7 +188,7 @@ class Tracker[M: Strict | Relaxed]:
         """Return an independent copy of this tracker."""
         tracker: Tracker[M] = Tracker(self.id_, mode=self.mode)
         tracker.columns = {col: set(deps) for col, deps in self.columns.items()}
-        tracker.order = self.order
+        tracker._order = self._order
         tracker.index = self.index
         return tracker
 
