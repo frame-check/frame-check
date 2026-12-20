@@ -9,7 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "frame-check-core",
-    "pygls==2.1.1",
+    "pygls==3.0.0",
 ]
 
 [project.scripts]
