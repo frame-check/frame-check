@@ -1,5 +1,7 @@
 from typing import Literal, overload
 
+from .labels import Label
+
 Strict = Literal["strict"]
 Relaxed = Literal["relaxed"]
 
@@ -12,27 +14,53 @@ class Tracker[M: Strict | Relaxed]:
     In 'relaxed' mode: Missing dependencies are auto-created, never returns errors.
     """
 
-    __slots__ = ("_is_strict", "columns", "id_", "mode")
+    __slots__ = ("_is_strict", "_order", "columns", "id_", "index", "mode")
 
     def __init__(self, id_: str, mode: M = "strict") -> None:  # type: ignore[assignment]
         self.id_ = id_
-        self.columns: dict[str, set[str]] = {}
+        self.columns: dict[Label, set[Label]] = {}
+        # The names of the index levels (None for an unnamed level), when
+        # known exactly, e.g. ("a",) after set_index("a"); None if not known
+        self.index: tuple[Label | None, ...] | None = None
+        # Dict iteration order is incidental: handlers often supply sets.
+        self._order: tuple[Label, ...] | None = None
         self.mode = mode
         self._is_strict = mode == "strict"
+
+    @property
+    def order(self) -> tuple[Label, ...] | None:
+        """Materialize surviving labels only when order is requested.
+
+        Removing keys preserves relative order. Additions and arbitrary
+        replacements invalidate the snapshot, so only deletions can have
+        changed its length while it remains known.
+        """
+        if self._order is not None and len(self.columns) != len(self._order):
+            self._order = tuple(key for key in self._order if key in self.columns)
+        return self._order
+
+    @order.setter
+    def order(self, value: tuple[Label, ...] | None) -> None:
+        self._order = value
+
+    def drop_known(self, labels: set[Label]) -> None:
+        """Remove validated labels without rebuilding unaffected columns."""
+        for label in labels:
+            del self.columns[label]
 
     @overload
     def try_get(
         self: "Tracker[Relaxed]",
-        column: str,
+        column: Label,
     ) -> None: ...
 
     @overload
     def try_get(
         self: "Tracker[Strict]",
-        column: str,
-    ) -> str | None: ...
+        column: Label,
+    ) -> Label | None: ...
 
-    def try_get(self, column: str) -> str | None:
+    def try_get(self, column: Label) -> Label | None:
         """
         Access a column (read operation).
 
@@ -52,21 +80,22 @@ class Tracker[M: Strict | Relaxed]:
             return column
 
         # Relaxed mode: auto-create the column
+        self.order = None
         columns[column] = set()
         return None
 
     @overload
     def try_add(
         self: "Tracker[Relaxed]",
-        column: str,
+        column: Label,
         *,
-        depends_on: str | list[str] | None = None,
+        depends_on: Label | list[Label] | None = None,
     ) -> None: ...
 
     @overload
     def try_add(
         self: "Tracker[Strict]",
-        column: str,
+        column: Label,
         *,
         depends_on: None = None,
     ) -> None: ...
@@ -74,14 +103,14 @@ class Tracker[M: Strict | Relaxed]:
     @overload
     def try_add(
         self: "Tracker[Strict]",
-        column: str,
+        column: Label,
         *,
-        depends_on: str | list[str],
-    ) -> list[str] | None: ...
+        depends_on: Label | list[Label],
+    ) -> list[Label] | None: ...
 
     def try_add(
-        self, column: str, *, depends_on: str | list[str] | None = None
-    ) -> list[str] | None:
+        self, column: Label, *, depends_on: Label | list[Label] | None = None
+    ) -> list[Label] | None:
         """
         Add a column to the tracker (write operation), optionally with dependencies.
 
@@ -95,7 +124,7 @@ class Tracker[M: Strict | Relaxed]:
 
         Args:
             column: The column name to add or write.
-            depends_on: Optional dependency column name(s). Can be a single string, a list of strings, or None.
+            depends_on: Optional dependency column label(s). Can be a single label, a list of labels, or None.
 
         Returns:
             None on success (or always in relaxed mode).
@@ -104,13 +133,15 @@ class Tracker[M: Strict | Relaxed]:
         columns = self.columns  # Local reference for faster lookups
 
         # Case 1: Adding a column without dependencies (e.g., df['X'] = 1)
+        if column not in columns:
+            self.order = None
         if depends_on is None:
             if column not in columns:
                 columns[column] = set()
             return None
 
         # Normalize depends_on to a list for uniform processing
-        dependencies = [depends_on] if isinstance(depends_on, str) else depends_on
+        dependencies = depends_on if isinstance(depends_on, list) else [depends_on]
 
         # Case 2: Adding a column with dependencies (e.g., df['F'] = df['A'] + df['B'])
         # In strict mode, collect all missing dependencies first
@@ -127,6 +158,7 @@ class Tracker[M: Strict | Relaxed]:
         # Relaxed mode: auto-create any missing dependencies
         for dep in dependencies:
             if dep not in columns:
+                self.order = None
                 columns[dep] = set()
 
         # All dependencies are valid (or were created), add them
@@ -135,7 +167,7 @@ class Tracker[M: Strict | Relaxed]:
         columns[column].update(dependencies)
         return None
 
-    def set_columns(self, columns: set[str]) -> None:
+    def set_columns(self, columns: set[Label]) -> None:
         """
         Replace the tracked columns in place (e.g. after `df.drop(..., inplace=True)`).
 
@@ -145,6 +177,7 @@ class Tracker[M: Strict | Relaxed]:
         Args:
             columns: The complete set of columns the DataFrame now has.
         """
+        self.order = None
         current = self.columns
         for column in current.keys() - columns:
             del current[column]
@@ -155,10 +188,12 @@ class Tracker[M: Strict | Relaxed]:
         """Return an independent copy of this tracker."""
         tracker: Tracker[M] = Tracker(self.id_, mode=self.mode)
         tracker.columns = {col: set(deps) for col, deps in self.columns.items()}
+        tracker._order = self._order
+        tracker.index = self.index
         return tracker
 
     @classmethod
-    def new_with_columns(cls, id_: str, columns: list[str]) -> "Tracker[Strict]":
+    def new_with_columns(cls, id_: str, columns: list[Label]) -> "Tracker[Strict]":
         """
         Create a new strict-mode tracker with a predefined schema.
 
@@ -174,7 +209,7 @@ class Tracker[M: Strict | Relaxed]:
             tracker.columns[column] = set()
         return tracker
 
-    def get_core(self) -> list[str]:
+    def get_core(self) -> list[Label]:
         """
         Get all independent columns (columns with no dependencies).
 

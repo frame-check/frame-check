@@ -18,6 +18,8 @@ import ast
 import re
 from dataclasses import dataclass
 
+from ..labels import Label
+
 _LOCAL = "__fc_local__"
 _QUOTED = "__fc_quoted_"
 
@@ -182,10 +184,10 @@ def _normalize(label: str) -> str:
     return re.sub(r"[\W_]+", "", label).lower()
 
 
-def missing_reads(line: ExprLine, available: set[str]) -> list[str]:
+def missing_reads(line: ExprLine, available: set[Label]) -> list[Label]:
     """The names read by `line` that pandas can't resolve to a column."""
-    loose = {_normalize(column) for column in available}
-    missing = []
+    loose = {_normalize(str(column)) for column in available}
+    missing: list[Label] = []
     for name in line.reads:
         if name in available:
             continue

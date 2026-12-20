@@ -67,7 +67,7 @@ def format_diagnostic_rich(
 
     # Build header line - combine main message with suggestion inline
     if suggestion:
-        header_msg = f"{main_msg}. Did you mean '{suggestion}'?"
+        header_msg = f"{main_msg}. Did you mean {suggestion}?"
     else:
         header_msg = f"{main_msg}."
 
@@ -135,8 +135,9 @@ def _parse_message(message: str) -> tuple[str, str | None, str | None]:
     for line in msg_lines[1:]:
         line = line.strip()
         if line.startswith("Did you mean:"):
-            # Extract suggestion: "Did you mean: 'Name'?" -> "Name"
-            suggestion = line.replace("Did you mean:", "").strip().strip("'?")
+            # Extract suggestion: "Did you mean: 'Name'?" -> "'Name'"; labels
+            # keep their quoting, so integer labels (0) stay unquoted
+            suggestion = line.replace("Did you mean:", "").strip().removesuffix("?")
         elif line.startswith("Available columns:"):
             # Extract columns and simplify format
             cols_part = line.replace("Available columns:", "").strip()

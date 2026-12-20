@@ -6,6 +6,7 @@ through the checker, and the resulting column sets must match.
 
 import pytest
 from frame_check_core.checker import Checker
+from frame_check_core.labels import Label
 
 SETUP = """
 import pandas as pd
@@ -22,7 +23,7 @@ def _pandas_columns(expr: str) -> set[str]:
     return set(eval(expr, namespace).columns)
 
 
-def _checker_columns(expr: str) -> set[str] | None:
+def _checker_columns(expr: str) -> set[Label] | None:
     fc = Checker.check(SETUP + f"out = {expr}\n")
     assert fc.diagnostics == []
     tracker = fc.dfs.get("out")
@@ -124,12 +125,7 @@ JOIN_CASES = [
 @pytest.mark.support(code="#CAM-13")
 @pytest.mark.parametrize("expr", JOIN_CASES)
 def test_cam_13_join_matches_pandas(expr: str):
-    if "set_index" in expr:
-        # set_index isn't tracked; compare with the equivalent frame
-        expr_checked = expr.replace('R.set_index("key")', 'R[["b", "v"]]')
-    else:
-        expr_checked = expr
-    assert _checker_columns(expr_checked) == _pandas_columns(expr)
+    assert _checker_columns(expr) == _pandas_columns(expr)
 
 
 @pytest.mark.support(code="#CAM-13-1")

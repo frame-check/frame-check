@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+from frame_check_core.labels import Label, format_label, sorted_labels
 from frame_check_core.util.col_similarity import zero_deps_jaro_winkler
 
 from .region import CodeRegion
@@ -36,12 +37,12 @@ from .region import CodeRegion
 class IllegalAccess:
     """A call that references columns missing from a DataFrame."""
 
-    missing: list[str]
+    missing: list[Label]
     # Label of the frame the columns are missing from, when it isn't the
     # frame the method is called on (e.g. the right side of a merge)
     frame: str | None = None
     # Columns of that frame, for the "available columns" hint
-    available: list[str] | None = None
+    available: list[Label] | None = None
 
 
 class Severity(StrEnum):
@@ -70,7 +71,17 @@ class Diagnostic:
     data_src_region: CodeRegion | None = None
 
 
-def _format_columns(cols: list[str], max_display: int = 8) -> str:
+def _quick_fix(missing: Label, suggestion: Label | None) -> str | None:
+    """
+    The `name_suggestion` of a diagnostic: editors replace the text between
+    the quotes of the missing label with it, so only string labels qualify.
+    """
+    if isinstance(missing, str) and isinstance(suggestion, str):
+        return suggestion
+    return None
+
+
+def _format_columns(cols: list[Label], max_display: int = 8) -> str:
     """
     Format a list of column names for display in diagnostic messages.
 
@@ -82,7 +93,7 @@ def _format_columns(cols: list[str], max_display: int = 8) -> str:
         max_display: Maximum columns to show before truncating (default: 8).
 
     Returns:
-        A formatted string of quoted column names.
+        A formatted string of column labels (strings quoted, integers not).
 
     Example:
         >>> _format_columns(['A', 'B', 'C'])
@@ -91,17 +102,17 @@ def _format_columns(cols: list[str], max_display: int = 8) -> str:
         >>> _format_columns(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'])
         "'A', 'B', 'C', ...+5 more..., 'I', 'J'"
     """
-    sorted_cols = sorted(cols)
+    sorted_cols = sorted_labels(cols)
     if len(sorted_cols) <= max_display:
-        return ", ".join(f"'{c}'" for c in sorted_cols)
+        return ", ".join(format_label(c) for c in sorted_cols)
     # Show first 3, count, last 2: 'A', 'B', 'C', ...+10 more..., 'Y', 'Z'
-    first = ", ".join(f"'{c}'" for c in sorted_cols[:3])
-    last = ", ".join(f"'{c}'" for c in sorted_cols[-2:])
+    first = ", ".join(format_label(c) for c in sorted_cols[:3])
+    last = ", ".join(format_label(c) for c in sorted_cols[-2:])
     remaining = len(sorted_cols) - 5
     return f"{first}, ...+{remaining} more..., {last}"
 
 
-def df_is_not_declared(node: ast.Subscript) -> Diagnostic:
+def df_is_not_declared(node: ast.Subscript | ast.Attribute) -> Diagnostic:
     """
     Create a diagnostic for referencing an undeclared DataFrame.
 
@@ -129,11 +140,11 @@ def df_is_not_declared(node: ast.Subscript) -> Diagnostic:
 
 
 def wrong_assignment(
-    write_col: str,
-    missing_cols: list[str],
-    write_node: ast.Subscript,
+    write_col: Label,
+    missing_cols: list[Label],
+    write_node: ast.Subscript | ast.Attribute,
     df_name: str,
-    available_cols: list[str],
+    available_cols: list[Label],
 ) -> Diagnostic:
     """
     Create a diagnostic for an assignment referencing non-existent columns.
@@ -170,10 +181,10 @@ def wrong_assignment(
     if len(missing_cols) == 1:
         lines.append(
             f"Cannot assign to {df_name}[{write_col!r}]: "
-            f"column '{missing_cols[0]}' does not exist."
+            f"column {format_label(missing_cols[0])} does not exist."
         )
     else:
-        formatted = ", ".join(f"'{col}'" for col in missing_cols)
+        formatted = ", ".join(format_label(col) for col in missing_cols)
         lines.append(
             f"Cannot assign to {df_name}[{write_col!r}]: "
             f"columns {formatted} do not exist."
@@ -183,10 +194,10 @@ def wrong_assignment(
     suggestions: list[str] = []
     first_suggestion: str | None = None
     for col in missing_cols:
-        if similar := zero_deps_jaro_winkler(col, available_cols):
-            suggestions.append(f"'{col}' -> '{similar}'")
+        if (similar := zero_deps_jaro_winkler(col, available_cols)) is not None:
+            suggestions.append(f"{format_label(col)} -> {format_label(similar)}")
             if first_suggestion is None:
-                first_suggestion = similar
+                first_suggestion = _quick_fix(col, similar)
 
     if suggestions:
         lines.append(f"  Did you mean: {', '.join(suggestions)}?")
@@ -204,20 +215,21 @@ def wrong_assignment(
 
 
 def wrong_read(
-    col_name: str,
-    node: ast.Subscript,
+    col_name: Label,
+    node: ast.Subscript | ast.Attribute,
     df_name: str,
-    available_cols: list[str],
+    available_cols: list[Label],
 ) -> Diagnostic:
     """
     Create a diagnostic for reading a non-existent column.
 
     Called when code reads from a column that doesn't exist, such as
-    `print(df['X'])` where 'X' is not a valid column.
+    `print(df['X'])` or `print(df.X)` where 'X' is not a valid column.
 
     Args:
         col_name: The column name being read (e.g., 'X').
-        node: The AST node for the subscript (for location info).
+        node: The AST node for the subscript or attribute (for location
+            info).
         df_name: The name of the DataFrame variable (e.g., 'df').
         available_cols: List of columns that actually exist on the DataFrame.
 
@@ -237,12 +249,16 @@ def wrong_read(
           |
           = available: Age, Email, Name
     """
-    lines: list[str] = [f"Column '{col_name}' does not exist on DataFrame '{df_name}'."]
+    header = f"Column {format_label(col_name)} does not exist on DataFrame '{df_name}'"
+    if isinstance(node, ast.Attribute):
+        # df.X: an AttributeError rather than a KeyError
+        header += " (attribute access)"
+    lines: list[str] = [f"{header}."]
 
     # Suggestion if similar column exists
     similar = zero_deps_jaro_winkler(col_name, available_cols)
-    if similar:
-        lines.append(f"  Did you mean: '{similar}'?")
+    if similar is not None:
+        lines.append(f"  Did you mean: {format_label(similar)}?")
 
     # Show available columns
     if available_cols:
@@ -252,16 +268,19 @@ def wrong_read(
         message="\n".join(lines),
         severity=Severity.ERROR,
         region=CodeRegion.from_ast_node(node=node),
-        name_suggestion=similar,
+        # The quick fix replaces a quoted label, which attribute access lacks
+        name_suggestion=(
+            None if isinstance(node, ast.Attribute) else _quick_fix(col_name, similar)
+        ),
     )
 
 
 def missing_columns(
     action: str,
-    missing_cols: list[str],
+    missing_cols: list[Label],
     node: ast.expr,
     df_name: str,
-    available_cols: list[str],
+    available_cols: list[Label],
     region: CodeRegion | None = None,
 ) -> Diagnostic:
     """
@@ -288,19 +307,19 @@ def missing_columns(
         "df.drop(): column 'Nmae' does not exist on DataFrame 'df'."
     """
     if len(missing_cols) == 1:
-        subject = f"column '{missing_cols[0]}' does not exist"
+        subject = f"column {format_label(missing_cols[0])} does not exist"
     else:
-        formatted = ", ".join(f"'{col}'" for col in missing_cols)
+        formatted = ", ".join(format_label(col) for col in missing_cols)
         subject = f"columns {formatted} do not exist"
     lines: list[str] = [f"{action}: {subject} on DataFrame '{df_name}'."]
 
     suggestions: list[str] = []
     first_suggestion: str | None = None
     for col in missing_cols:
-        if similar := zero_deps_jaro_winkler(col, available_cols):
-            suggestions.append(f"'{col}' -> '{similar}'")
+        if (similar := zero_deps_jaro_winkler(col, available_cols)) is not None:
+            suggestions.append(f"{format_label(col)} -> {format_label(similar)}")
             if first_suggestion is None:
-                first_suggestion = similar
+                first_suggestion = _quick_fix(col, similar)
 
     if suggestions:
         lines.append(f"  Did you mean: {', '.join(suggestions)}?")

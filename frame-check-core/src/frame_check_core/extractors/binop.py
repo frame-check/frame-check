@@ -7,6 +7,7 @@ the binary operation tree to find all column references.
 
 Example patterns matched:
     df['A'] + df['B']
+    df.A + df['B']
     df['price'] * df['quantity']
     df['A'] + df['B'] - df['C']
     (df['A'] + df['B']) * df['C']
@@ -26,6 +27,7 @@ import ast
 
 from frame_check_core.refs import ColumnRef, is_binop
 
+from .attribute import extract_attribute_ref
 from .column import extract_single_column_ref
 
 __all__ = ["extract_column_refs_from_binop"]
@@ -68,6 +70,8 @@ def extract_column_refs_from_binop(node: ast.expr) -> list[ColumnRef] | None:
             stack.extend([n.left, n.right])
         elif ref := extract_single_column_ref(n):
             refs.append(ref)
+        elif attribute_refs := extract_attribute_ref(n):
+            refs.extend(attribute_refs)
         else:
             return None  # Non-column operand in expression
 

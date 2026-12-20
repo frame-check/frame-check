@@ -332,7 +332,7 @@ if c:
 else:
     cols = ["A"]
 """)
-    assert checker.definitions["cols"] == ["A"]
+    assert checker._definition("cols") == ["A"]
 
 
 def test_named_index_is_unioned():

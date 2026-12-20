@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import ClassVar, Union
 
 from ..diagnostic import IllegalAccess
+from ..labels import Label, literal_label
 
 
 class _Unknown:
@@ -20,16 +21,95 @@ class ColumnLambda:
     `columns` are the labels the lambda reads from its argument, in order.
     """
 
-    columns: tuple[str, ...]
+    columns: tuple[Label, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LoopLabels:
+    """The labels a loop variable takes, one per iteration (`for c in ["a", "b"]`).
+
+    It isn't a value: `get_value` resolves the variable to Unknown, so
+    handlers never take every label at once for what is one label per
+    iteration. The checker uses it for column keys (`df[c]`) only.
+
+    `checked` is whether a read with it must succeed for every label: it is
+    False when the loop body may skip or guard the read for some labels
+    (`if c in df: ...`, `break`, `try`, ...).
+    """
+
+    labels: tuple[Label, ...]
+    checked: bool
+
+
+class TupleValue(list):
+    """
+    A tuple, resolved as a list like lists are (handlers take either), but
+    told apart where they differ: `df[("a", "b")]` is a single column.
+    """
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is TupleValue and list.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Pending:
+    """
+    A definition that holds only if a condition, checked on first use, does.
+
+    The checker wraps values whose validity depends on how the name is used
+    in the whole module (e.g. a list that may be changed in place), so the
+    module is only scanned when such a value is actually used. `resolve`
+    gives the value, or Unknown if the condition doesn't hold.
+
+    `key` identifies the condition: pending values are equal if they have
+    the same value and key (e.g. the same list bound to the same name in
+    two branches).
+    """
+
+    __slots__ = ("_condition", "_resolved", "key", "value")
+
+    def __init__(
+        self, value: "Result", key: object, condition: Callable[[], bool]
+    ) -> None:
+        self.value = value
+        self.key = key
+        self._condition = condition
+        self._resolved: Result | None = None
+
+    def resolve(self) -> "Result":
+        if self._resolved is None:
+            value = self.value if self._condition() else Unknown
+            if isinstance(value, Pending):
+                value = value.resolve()
+            self._resolved = value
+        return self._resolved
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, Pending)
+            and self.key == other.key
+            and self.value == other.value
+        )
+
+    __hash__ = None  # type: ignore[assignment]
 
 
 Result = Union[
     str,
     bool,
     int,
+    float,
     dict,
     list,
     ColumnLambda,
+    LoopLabels,
+    Pending,
     "PD",
     "PDMethod",
     "DF",
@@ -82,16 +162,37 @@ def get_value(
         case ast.Constant(value=int(result)):
             return result
 
+        case ast.Constant(value=float(result)):
+            return result
+
+        # Signed numbers: df.shift(-1)
+        case ast.UnaryOp(
+            op=ast.USub() | ast.UAdd() as op,
+            operand=ast.Constant(value=int() | float() as number),
+        ) if not isinstance(number, bool):
+            return -number if isinstance(op, ast.USub) else number
+
         case ast.List(elts=elts) | ast.Tuple(elts=elts):
+            if any(isinstance(elt, ast.Starred) for elt in elts):
+                # [*names, "A"]: the elements can't be known
+                return Unknown
             elements = []
             for elt in elts:
                 parsed_elt = get_value(elt, definitions, frames)
                 elements.append(parsed_elt)
+            if isinstance(node, ast.Tuple):
+                return TupleValue(elements)
             return elements
 
         case ast.Name(id=name):
             # Look up variable value in definitions
-            return definitions.get(name, Unknown)
+            value = definitions.get(name, Unknown)
+            if isinstance(value, Pending):
+                value = value.resolve()
+            return Unknown if isinstance(value, LoopLabels) else value
+
+        case ast.JoinedStr(values=values):
+            return _format_fstring(values, definitions)
 
         case ast.Dict(keys=keys, values=values):
             result_dict = {}
@@ -99,9 +200,10 @@ def get_value(
                 if key_node is None:
                     continue
                 key = get_value(key_node, definitions, frames)
-                if isinstance(key, (list, dict)):
+                if isinstance(key, (list, dict)) or isinstance(key_node, ast.UnaryOp):
                     # e.g. a tuple key ("A", "x"): unhashable as resolved, and
-                    # not a plain column label anyway
+                    # not a plain column label anyway. Negative keys aren't
+                    # supported labels (reads like df[-1] aren't checked).
                     key = Unknown
                 value = get_value(value_node, definitions, frames)
                 result_dict[key] = value
@@ -119,14 +221,60 @@ def get_value(
             return Unknown
 
 
-def _lambda_columns(body: ast.expr, param: str) -> tuple[str, ...]:
+# f-string conversions: !s, !r, !a
+_CONVERSIONS: dict[int, Callable[[object], str]] = {
+    ord("s"): str,
+    ord("r"): repr,
+    ord("a"): ascii,
+}
+
+
+def _format_fstring(values: list[ast.expr], definitions: dict[str, Result]) -> Result:
+    """
+    The value of an f-string whose parts all resolve, e.g. `f"c_{i}"` with
+    `i = 1` gives "c_1".
+
+    Only strings and integers are formatted (as `format()` would), with an
+    optional conversion and a format spec that resolves too. Anything else
+    (an unresolved name, a call, an expression) gives Unknown.
+    """
+    parts = []
+    for part in values:
+        match part:
+            case ast.Constant(value=str(text)):
+                parts.append(text)
+            case ast.FormattedValue(
+                value=expr, conversion=conversion, format_spec=spec
+            ):
+                value = get_value(expr, definitions)
+                if type(value) is not str and type(value) is not int:
+                    return Unknown
+                if conversion != -1:
+                    if conversion not in _CONVERSIONS:
+                        return Unknown
+                    value = _CONVERSIONS[conversion](value)
+                format_spec = "" if spec is None else get_value(spec, definitions)
+                if not isinstance(format_spec, str):
+                    return Unknown
+                try:
+                    parts.append(format(value, format_spec))
+                except ValueError:
+                    return Unknown
+            case _:
+                return Unknown
+    return "".join(parts)
+
+
+def _lambda_columns(body: ast.expr, param: str) -> tuple[Label, ...]:
     """Collect the column labels read as `param["col"]` inside a lambda body."""
-    columns: list[str] = []
+    columns: list[Label] = []
     for child in ast.walk(body):
         match child:
-            case ast.Subscript(
-                value=ast.Name(id=name), slice=ast.Constant(value=str(column))
-            ) if name == param and column not in columns:
+            case ast.Subscript(value=ast.Name(id=name), slice=key) if (
+                name == param
+                and (column := literal_label(key)) is not None
+                and column not in columns
+            ):
                 columns.append(column)
     return tuple(columns)
 
@@ -172,7 +320,7 @@ def idx_or_key(
     return Unknown
 
 
-PDFuncResult = tuple[set[str] | None, IllegalAccess | None]
+PDFuncResult = tuple[set[Label] | None, IllegalAccess | None]
 PDFunc = Callable[[list[Result], dict[str, Result]], PDFuncResult]
 PDMethodResult = tuple["DF | None", IllegalAccess | None]
 
@@ -221,8 +369,8 @@ class PDMethod:
 
 # (updated, returned, error); updated is None when the call changes the frame
 # in place in a way that can't be determined statically
-DFFuncResult = tuple[set[str] | None, set[str] | None, IllegalAccess | None]
-DFFunc = Callable[[set[str], list[Result], dict[str, Result]], DFFuncResult]
+DFFuncResult = tuple[set[Label] | None, set[Label] | None, IllegalAccess | None]
+DFFunc = Callable[[set[Label], list[Result], dict[str, Result]], DFFuncResult]
 DFMethodResult = tuple["DF | None", "DF | None", IllegalAccess | None]
 
 
@@ -231,8 +379,8 @@ class DF:
 
     func_registry: ClassVar[dict[str, DFFunc]] = {}
 
-    def __init__(self, columns: Iterable[str], label: str | None = None):
-        self.columns: set[str] = set(columns)
+    def __init__(self, columns: Iterable[Label], label: str | None = None):
+        self.columns: set[Label] = set(columns)
         # How the frame is referred to in diagnostics, e.g. 'df'
         self.label = label
 
