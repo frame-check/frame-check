@@ -34,7 +34,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Self
 
@@ -1682,8 +1682,8 @@ class Checker(ast.NodeVisitor):
         # checked in an assignment, deleted columns, called methods)
         self._skip_subscripts: set[int] = set()
         # Names `df.<name>` may read without being a column (see
-        # _dynamic_attributes), set when visiting a module
-        self._dynamic_attributes: set[str] = set()
+        # _dynamic_attributes). Share the lazy scan with helper scopes.
+        self._dynamic_attributes: Callable[[], set[str]] = set
         # _eval_frame results by node id, so each expression's diagnostics
         # are reported once however many code paths evaluate it
         self._frames: dict[int, tuple[str, set[Label]] | None] = {}
@@ -1858,6 +1858,31 @@ class Checker(ast.NodeVisitor):
         generator, which is the single largest cost of a check.
         """
         visit = self.visit
+        # These common nodes have fixed children. Avoid visiting context
+        # and operator tokens, which cannot contain column reads.
+        if isinstance(node, ast.Attribute):
+            visit(node.value)
+            return
+        if isinstance(node, ast.Call):
+            visit(node.func)
+            for arg in node.args:
+                visit(arg)
+            for keyword in node.keywords:
+                visit(keyword.value)
+            return
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                visit(target)
+            visit(node.value)
+            return
+        if isinstance(node, ast.BinOp):
+            visit(node.left)
+            visit(node.right)
+            return
+        if isinstance(node, ast.Subscript):
+            visit(node.value)
+            visit(node.slice)
+            return
         for field in node._fields:
             value = getattr(node, field, None)
             if isinstance(value, list):
@@ -1876,14 +1901,14 @@ class Checker(ast.NodeVisitor):
 
     def visit_Module(self, node: ast.Module) -> None:
         """
-        Visit a module, whose top-level definitions always run, after finding
-        the attributes the code may give frames. Its scope is the outermost
+        Visit a module, whose top-level definitions always run. Defer the
+        attribute scan until an ambiguous attribute needs checking. Its scope is the outermost
         (see `_name_uses`).
         """
         self._direct = {id(stmt) for stmt in node.body}
         self._module = node
         self._module_name_sets = None
-        self._dynamic_attributes = _dynamic_attributes(node)
+        self._dynamic_attributes = cache(partial(_dynamic_attributes, node))
         self._scopes, self._uses = [(node, None)], {}
         self.generic_visit(node)
 
@@ -2233,7 +2258,7 @@ class Checker(ast.NodeVisitor):
 
     def _may_read_column(self, node: ast.Attribute) -> bool:
         """Whether `<frame>.<name>` may only be the column `name`."""
-        return may_be_column(node.attr) and node.attr not in self._dynamic_attributes
+        return may_be_column(node.attr) and node.attr not in self._dynamic_attributes()
 
     def _check_attribute_read(self, node: ast.Attribute) -> None:
         """
@@ -2243,7 +2268,7 @@ class Checker(ast.NodeVisitor):
         AttributeError otherwise. Called methods (`df.X()`) aren't checked:
         libraries may add methods to DataFrames.
         """
-        if not self._may_read_column(node):
+        if not may_be_column(node.attr):
             return
         value = node.value
         if isinstance(value, ast.Name):
@@ -2261,6 +2286,8 @@ class Checker(ast.NodeVisitor):
             if frame is None or node.attr in frame[1]:
                 return
             label, columns = frame[0], list(frame[1])
+        if node.attr in self._dynamic_attributes():
+            return
         self._report(
             _root_name(value),
             diagnostic.wrong_read(
@@ -4663,6 +4690,17 @@ class Checker(ast.NodeVisitor):
             `_skip_subscripts` to prevent duplicate diagnostics
             in `visit_Subscript`.
         """
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            self._assign_name(node.targets[0], node.value)
+            return
+
+        # Plain df[key] assignments cannot be axis replacements or
+        # .loc/.at writes. Avoid rescanning their target for those cases.
+        if len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                return self._assign_column(node)
+
         # df.index = ..., df.index.name = ...: the index may now be named
         for target in node.targets:
             if (name := _index_attribute_root(target)) is not None:
@@ -4699,10 +4737,6 @@ class Checker(ast.NodeVisitor):
                 self._bind_alias(target.id, first.id)
             return
 
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            self._assign_name(node.targets[0], node.value)
-            return
-
         # Unpacking into columns: df["a"], df["b"] = ...
         if len(node.targets) == 1 and isinstance(
             node.targets[0], (ast.Tuple, ast.List)
@@ -4716,6 +4750,10 @@ class Checker(ast.NodeVisitor):
         if len(node.targets) != 1:
             return self.generic_visit(node)
 
+        self._assign_column(node)
+
+    def _assign_column(self, node: ast.Assign) -> None:
+        """Track a single column target or fall back to ordinary traversal."""
         target_ref = extract_single_column_ref(node.targets[0])
         if target_ref is None:
             self.generic_visit(node)
@@ -5050,6 +5088,27 @@ class Checker(ast.NodeVisitor):
         Args:
             node: The subscript AST node to validate.
         """
+        # A literal key on a plain name has no nested expressions to
+        # analyze. Validate directly without allocating a ColumnRef.
+        if type(node.value) is ast.Name and type(node.slice) is ast.Constant:
+            name = node.value.id
+            if type(node.ctx) is not ast.Load:
+                self._forget_mutated(node.value)
+            elif id(node) not in self._skip_subscripts and name in self.dfs:
+                label = literal_label(node.slice)
+                tracker = self.dfs[name]
+                if label is not None and tracker.try_get(label) is not None:
+                    self._report(
+                        name,
+                        diagnostic.wrong_read(
+                            col_name=label,
+                            node=node,
+                            df_name=name,
+                            available_cols=list(tracker.columns),
+                        ),
+                    )
+            return
+
         if type(node.ctx) is not ast.Load:
             # rows["x"] = 1, del rows[0]: the container changes in place
             self._forget_mutated(node.value)
