@@ -6,6 +6,7 @@ test *args:
 alias d := docs
 
 docs *cmd="":
+    uv run scripts/gen_features.py
     uv run zensical {{ cmd }}
 
 lsp-code:
