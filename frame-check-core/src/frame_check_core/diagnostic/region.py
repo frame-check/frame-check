@@ -6,15 +6,14 @@ from typing import Self
 
 @dataclass(kw_only=True, order=True, frozen=True)
 class CodePosition:
-    """Represents a point in source code."""
+    """
+    Represents a point in source code.
+
+    Like in `ast`, rows count from 1 and columns are UTF-8 byte offsets.
+    """
 
     row: int = 0
     col: int = 0
-
-    def as_lsp_position(self) -> tuple[int, int]:
-        """Convert to zero-indexed tuple (Usually for LSP)"""
-
-        return (self.row - 1, self.col)
 
     def __str__(self) -> str:
         return f"{self.row}:{self.col}"
@@ -25,6 +24,9 @@ class CodeRegion:
     """
     Represents a rectangular region (end exclusive) in source code,
     bounded by a start (top left) and end (bottom right) position.
+
+    Exclusive applies to rows too: `end.row` is the row after the last one.
+    Use `last_row` for the row that `end.col` is on.
     """
 
     start: CodePosition
@@ -33,6 +35,12 @@ class CodeRegion:
     def __post_init__(self):
         if self.end < self.start:
             raise ValueError("End position must not be before start position.")
+
+    @property
+    def last_row(self) -> int:
+        """The last row of the region, which `end.col` is a column of"""
+
+        return self.end.row - 1
 
     @cached_property
     def row_span(self) -> int:

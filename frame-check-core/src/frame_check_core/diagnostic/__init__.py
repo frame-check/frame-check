@@ -23,6 +23,7 @@ Example CLI output:
 """
 
 import ast
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -67,18 +68,52 @@ class Diagnostic:
     region: CodeRegion
     hint: list[str] | None = None
     name_suggestion: str | None = None
+    # The string literal that `name_suggestion` replaces. None if the label
+    # isn't written out exactly once (e.g. it comes from a variable)
+    suggestion_region: CodeRegion | None = None
     definition_region: CodeRegion | None = None
     data_src_region: CodeRegion | None = None
 
 
 def _quick_fix(missing: Label, suggestion: Label | None) -> str | None:
     """
-    The `name_suggestion` of a diagnostic: editors replace the text between
-    the quotes of the missing label with it, so only string labels qualify.
+    The `name_suggestion` of a diagnostic: editors replace the literal of the
+    missing label with it, so only string labels qualify.
     """
     if isinstance(missing, str) and isinstance(suggestion, str):
         return suggestion
     return None
+
+
+def _label_nodes(node: ast.expr) -> list[ast.expr]:
+    """The parts of an operation on columns that hold their labels."""
+    match node:
+        case ast.Subscript(slice=key):
+            return [key]
+        case ast.Call(args=args, keywords=keywords):
+            return [*args, *(keyword.value for keyword in keywords)]
+    return []
+
+
+def _literal_region(label: Label, nodes: Iterable[ast.expr]) -> CodeRegion | None:
+    """
+    The region of the string literal `label` in `nodes`.
+
+    None unless there is exactly one: an editor must not replace a string that
+    merely equals the label. Nested calls (`other.drop(columns="a")`) are
+    skipped for the same reason, and f-strings because their parts have no
+    quotes.
+    """
+    found: list[ast.expr] = []
+    pending: list[ast.AST] = list(nodes)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Constant):
+            if node.value == label:
+                found.append(node)
+        elif not isinstance(node, (ast.Call, ast.Lambda, ast.JoinedStr)):
+            pending.extend(ast.iter_child_nodes(node))
+    return CodeRegion.from_ast_node(node=found[0]) if len(found) == 1 else None
 
 
 def _format_columns(cols: list[Label], max_display: int = 8) -> str:
@@ -145,6 +180,7 @@ def wrong_assignment(
     write_node: ast.Subscript | ast.Attribute,
     df_name: str,
     available_cols: list[Label],
+    read_nodes: Iterable[ast.expr] = (),
 ) -> Diagnostic:
     """
     Create a diagnostic for an assignment referencing non-existent columns.
@@ -158,6 +194,8 @@ def wrong_assignment(
         write_node: The AST node for the assignment target (for location info).
         df_name: The name of the DataFrame variable (e.g., 'df').
         available_cols: List of columns that actually exist on the DataFrame.
+        read_nodes: The column reads being assigned (e.g., `df['A']`), where
+            the missing labels are written.
 
     Returns:
         A Diagnostic with:
@@ -191,13 +229,16 @@ def wrong_assignment(
         )
 
     # Suggestions for each missing column
+    label_nodes = [label for read in read_nodes for label in _label_nodes(read)]
     suggestions: list[str] = []
     first_suggestion: str | None = None
+    suggestion_region: CodeRegion | None = None
     for col in missing_cols:
         if (similar := zero_deps_jaro_winkler(col, available_cols)) is not None:
             suggestions.append(f"{format_label(col)} -> {format_label(similar)}")
             if first_suggestion is None:
                 first_suggestion = _quick_fix(col, similar)
+                suggestion_region = _literal_region(col, label_nodes)
 
     if suggestions:
         lines.append(f"  Did you mean: {', '.join(suggestions)}?")
@@ -211,6 +252,7 @@ def wrong_assignment(
         severity=Severity.ERROR,
         region=CodeRegion.from_ast_node(node=write_node),
         name_suggestion=first_suggestion,
+        suggestion_region=suggestion_region,
     )
 
 
@@ -272,6 +314,7 @@ def wrong_read(
         name_suggestion=(
             None if isinstance(node, ast.Attribute) else _quick_fix(col_name, similar)
         ),
+        suggestion_region=_literal_region(col_name, _label_nodes(node)),
     )
 
 
@@ -315,11 +358,13 @@ def missing_columns(
 
     suggestions: list[str] = []
     first_suggestion: str | None = None
+    suggestion_region: CodeRegion | None = None
     for col in missing_cols:
         if (similar := zero_deps_jaro_winkler(col, available_cols)) is not None:
             suggestions.append(f"{format_label(col)} -> {format_label(similar)}")
             if first_suggestion is None:
                 first_suggestion = _quick_fix(col, similar)
+                suggestion_region = _literal_region(col, _label_nodes(node))
 
     if suggestions:
         lines.append(f"  Did you mean: {', '.join(suggestions)}?")
@@ -332,4 +377,5 @@ def missing_columns(
         severity=Severity.ERROR,
         region=region or CodeRegion.from_ast_node(node=node),
         name_suggestion=first_suggestion,
+        suggestion_region=suggestion_region,
     )

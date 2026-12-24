@@ -4866,6 +4866,7 @@ class Checker(ast.NodeVisitor):
                     write_node=target_ref.node,
                     df_name=target_ref.df_name,
                     available_cols=list(tracker.columns.keys()),
+                    read_nodes=[ref.node for ref in read_refs],
                 ),
             )
         else:
