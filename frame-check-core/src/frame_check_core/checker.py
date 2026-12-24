@@ -1683,6 +1683,8 @@ class Checker(ast.NodeVisitor):
         # Subscript and attribute nodes not to check as column reads (already
         # checked in an assignment, deleted columns, called methods)
         self._skip_subscripts: set[int] = set()
+        # The reads done by `df["a"] += 1`, by the id of their target
+        self._augmented_reads: dict[int, ast.Subscript] = {}
         # Names `df.<name>` may read without being a column (see
         # _dynamic_attributes). Share the lazy scan with helper scopes.
         self._dynamic_attributes: Callable[[], set[str]] = set
@@ -2307,12 +2309,38 @@ class Checker(ast.NodeVisitor):
         )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """`x += ...` changes `x`, in place for a list (`rows += [...]`)."""
-        if isinstance(node.target, ast.Name):
-            self.definitions.pop(node.target.id, None)
-        else:
-            self._forget_mutated(node.target)
+        """
+        `x += ...` changes `x`, in place for a list (`rows += [...]`).
+
+        It reads `x` first: `df["a"] += 1` raises KeyError without a column
+        `a`, so subscripts are validated like reads.
+        """
+        target = node.target
+        if isinstance(target, ast.Name):
+            self.definitions.pop(target.id, None)
+            return self.generic_visit(node)
+        self._forget_mutated(target)
+        if isinstance(target, ast.Subscript):
+            self.visit(self._as_read(target))
+            self.visit(node.value)
+            return
         self.generic_visit(node)
+        if _columns_target(target):
+            # df.columns += "_x": the new names aren't known
+            result = ast.BinOp(left=target, op=node.op, right=node.value)
+            self._apply_columns_assignment(target, ast.copy_location(result, node))
+
+    def _as_read(self, target: ast.Subscript) -> ast.Subscript:
+        """
+        The read that `target += ...` does: `target` in a `Load` context.
+
+        Kept as long as the checker, which recognizes visited nodes by `id`.
+        """
+        read = self._augmented_reads.get(id(target))
+        if read is None:
+            read = ast.Subscript(target.value, target.slice, ast.Load())
+            self._augmented_reads[id(target)] = ast.copy_location(read, target)
+        return read
 
     def visit_arg(self, node: ast.arg) -> None:
         """Record function and lambda parameters as bound names."""
