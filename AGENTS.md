@@ -17,7 +17,9 @@ frame-check/
 ├── conftest.py                # Pytest configuration (at root for --support to work)
 ├── frame-check-core/          # Core type checker package
 │   ├── src/frame_check_core/
+│   │   ├── cli.py             # The `frame-check` command
 │   │   ├── checker.py         # Main AST visitor (entry point)
+│   │   ├── suppression.py     # `# frame-check: ignore` comments
 │   │   ├── analysis/          # The layers of the visitor (see its __init__.py)
 │   │   │   ├── state.py       # Tracked frames and names, walking the code
 │   │   │   ├── constant_labels.py  # Labels held by names and expressions

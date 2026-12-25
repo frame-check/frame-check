@@ -40,6 +40,9 @@ from frame_check_core.analysis.syntax import _collect_bound_names, _root_name
 
 # Ensure pandas and dataframe handlers are registered
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
+from frame_check_core.source import read_source
+from frame_check_core.suppression import remove_ignored
+from frame_check_core.util.deep_stack import with_deep_stack
 
 
 def format_diagnostic(
@@ -99,6 +102,9 @@ class Checker(Reads):
         code, analyzes it for potential column access errors in pandas
         DataFrames, and generates diagnostics.
 
+        Diagnostics on lines with a `# frame-check: ignore` comment are left
+        out, except for a module object, which has no comments.
+
         Args:
             code: The code to check. Can be a string of Python code,
                 a file path to a Python file or a AST module object.
@@ -112,15 +118,26 @@ class Checker(Reads):
             >>> len(checker.dfs)
             1
         """
+        try:
+            return cls._check(code)
+        except RecursionError:
+            # Rare enough not to pay for a thread every time
+            return with_deep_stack(partial(cls._check, code))
+
+    @classmethod
+    def _check(cls, code: str | Path | ast.Module) -> Self:
         checker = cls()
+        if isinstance(code, ast.Module):
+            checker.visit(code)
+            return checker
         if isinstance(code, Path):
-            source = code.read_text()
+            source = read_source(code)
             tree = ast.parse(source, filename=str(code))
-        elif isinstance(code, ast.Module):
-            tree = code
         else:
-            tree = ast.parse(code)
+            source = code
+            tree = ast.parse(source)
         checker.visit(tree)
+        checker.diagnostics = remove_ignored(checker.diagnostics, source)
         return checker
 
     def visit_Module(self, node: ast.Module) -> None:

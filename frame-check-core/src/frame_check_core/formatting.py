@@ -8,9 +8,11 @@ This module provides functions for formatting diagnostics with:
 - Caret underlines highlighting error positions
 """
 
+import unicodedata
 from pathlib import Path
 
 from frame_check_core import diagnostic
+from frame_check_core.source import split_lines, text_before
 
 # Terminal colors and formatting
 BOLD = "\033[1m"
@@ -62,6 +64,11 @@ def format_diagnostic_rich(
     loc = diag.region.start
     lines: list[str] = []
 
+    source_lines = split_lines(source_code) if source_code else []
+    code_line = source_lines[loc.row - 1] if loc.row <= len(source_lines) else None
+    before = None if code_line is None else text_before(code_line, loc.col)
+    col = loc.col if before is None else len(before)
+
     # Parse the message to extract main message, suggestion, and available columns
     main_msg, suggestion, available = _parse_message(diag.message)
 
@@ -71,7 +78,7 @@ def format_diagnostic_rich(
     else:
         header_msg = f"{main_msg}."
 
-    header = f"{file_path}:{loc.row}:{loc.col + 1}: {header_msg}"
+    header = f"{file_path}:{loc.row}:{col + 1}: {header_msg}"
 
     # Apply colors if enabled
     if color:
@@ -87,22 +94,18 @@ def format_diagnostic_rich(
     lines.append(f"{SPACE * line_width} {GUTTER_CHAR}")
 
     # Add source code line if available
-    if source_code:
-        source_lines = source_code.splitlines()
-        if 0 <= loc.row - 1 < len(source_lines):
-            code_line = source_lines[loc.row - 1]
-            # Strip indent and adjust column
-            stripped_line, relative_col = _strip_indent(code_line, loc.col)
+    if code_line is not None and before is not None:
+        lines.append(f"{loc.row:>{line_width}} {GUTTER_CHAR} {code_line.strip()}")
 
-            # Add the code line
-            lines.append(f"{loc.row:>{line_width}} {GUTTER_CHAR} {stripped_line}")
-
-            # Add underline with carets
-            underline_length = diag.region.col_span
-            caret_line = SPACE * relative_col + CARET * underline_length
-            if color:
-                caret_line = f"{YELLOW}{caret_line}{RESET}"
-            lines.append(f"{SPACE * line_width} {GUTTER_CHAR} {caret_line}")
+        # Add underline with carets, up to the end of the first line
+        if diag.region.last_row == loc.row:
+            code = text_before(code_line, diag.region.end.col)[len(before) :]
+        else:
+            code = code_line[len(before) :].rstrip()
+        caret_line = _blank(before.lstrip()) + CARET * max(1, _width(code))
+        if color:
+            caret_line = f"{YELLOW}{caret_line}{RESET}"
+        lines.append(f"{SPACE * line_width} {GUTTER_CHAR} {caret_line}")
 
     # Add empty gutter line
     lines.append(f"{SPACE * line_width} {GUTTER_CHAR}")
@@ -147,18 +150,18 @@ def _parse_message(message: str) -> tuple[str, str | None, str | None]:
     return main_msg, suggestion, available
 
 
-def _strip_indent(line: str, col_num: int) -> tuple[str, int]:
-    """
-    Strip leading whitespace and adjust column number accordingly.
+def _width(text: str) -> int:
+    """The number of columns `text` takes up in a terminal."""
+    return sum(
+        0
+        if unicodedata.combining(char)
+        else 2
+        if unicodedata.east_asian_width(char) in "WF"
+        else 1
+        for char in text
+    )
 
-    Args:
-        line: The source line with potential indentation.
-        col_num: The original column number.
 
-    Returns:
-        A tuple of (stripped_line, adjusted_col_num).
-    """
-    indent = len(line) - len(line.lstrip())
-    stripped_line = line.lstrip()
-    relative_col = max(0, col_num - indent)
-    return stripped_line, relative_col
+def _blank(text: str) -> str:
+    """Blanks as wide as `text`."""
+    return "".join(char if char == "\t" else SPACE * _width(char) for char in text)

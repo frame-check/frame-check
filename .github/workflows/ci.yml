@@ -36,6 +36,10 @@ jobs:
       - name: Run frame-check-core tests
         run: uv run pytest -v
 
+      # The development environment has packages that users don't
+      - name: Run the installed command
+        run: uv run --isolated --no-project --with ./frame-check-core frame-check --version
+
   lint-and-benchmark:
     name: Lint and Benchmark
     runs-on: ubuntu-latest

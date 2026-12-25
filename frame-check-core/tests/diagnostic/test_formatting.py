@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from frame_check_core.checker import Checker
 from frame_check_core.formatting import format_diagnostic_rich
 
@@ -212,3 +213,31 @@ df["CompletelyDifferent"]
 
     # Should still show available columns
     assert "= available:" in output
+
+
+@pytest.mark.parametrize(
+    ("line", "col", "carets"),
+    [
+        ('x = df["zz"]', 5, "    ^^^^^^^^"),
+        # Neither UTF-8 bytes...
+        ('print("éé", df["zz"])', 13, "            ^^^^^^^^"),
+        ('df["é"]', 1, "^^^^^^^"),
+        # ... nor characters, which can be two columns wide or none
+        ('print("名前", df["zz"])', 13, "              ^^^^^^^^"),
+        ('df["名前"]', 1, "^^^^^^^^^^"),
+        ('print("e\u0301", df["zz"])', 13, "           ^^^^^^^^"),
+        # Up to the end of the first line
+        ('print(0, df[["a",\n    "zz"]])', 10, "         ^^^^^^^^"),
+        # Python doesn't end a line at a form feed
+        ('"a\x0cb"; df["zz"]', 8, None),
+    ],
+)
+def test_position_in_characters(line: str, col: int, carets: str | None):
+    code = f'import pandas as pd\ndf = pd.DataFrame({{"a": [1]}})\nif c:\n    {line}\n'
+    (diag,) = Checker.check(code).diagnostics
+    output = format_diagnostic_rich(diag, "t.py", source_code=code, color=False)
+    header, _, shown, underline, *_ = output.split("\n")
+    assert header.startswith(f"t.py:4:{col + 4}: ")
+    assert shown == "4 | " + line.split("\n")[0]
+    if carets is not None:
+        assert underline == "  | " + carets
