@@ -40,7 +40,7 @@ def search(
     if result is None:
         return None
     statements, found = result
-    reduced = minimize(statements, found, directory)
+    reduced = minimize(statements, found, features, directory)
     return seed, found, "\n".join(line for lines in reduced for line in lines)
 
 

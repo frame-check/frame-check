@@ -7,9 +7,17 @@ from typing import Any
 
 from frame_check_core import diagnostic
 from frame_check_core.analysis.name_uses import _NameUses, _scan_names
+from frame_check_core.analysis.syntax import _binding_counts
 from frame_check_core.attributes import may_be_column
 from frame_check_core.handlers.groupby import GroupBy, Indexed
-from frame_check_core.handlers.models import LoopLabels, Pending, Result
+from frame_check_core.handlers.models import (
+    FRAME,
+    SHARED_FRAME,
+    FrameValue,
+    LoopLabels,
+    Pending,
+    Result,
+)
 from frame_check_core.labels import Label
 from frame_check_core.tracker import Relaxed, Strict, Tracker
 
@@ -141,6 +149,8 @@ class State(ast.NodeVisitor):
         self._budget = _CallBudget()
         self._calls: dict[int, _FrameSchema | None] = {}
         self._call_alias: dict[int, str] = {}
+        # Calls of helpers whose effects on their arguments were applied
+        self._applied_calls: set[int] = set()
         self._inputs: set[str] = set()
         self._effects: list[dict[str, _FrameSchema | None]] = []
         self._returned_aliases: list[str | None] = []
@@ -155,6 +165,8 @@ class State(ast.NodeVisitor):
         # global or nonlocal in it (see _module_names)
         self._module: ast.Module | None = None
         self._module_name_sets: tuple[set[str], set[str]] | None = None
+        # Its functions annotated as returning a frame (see _returns_frame)
+        self._frame_functions: set[str] | None = None
         # The enclosing module and function scopes, innermost last, with
         # their local names (None for the module: every name)
         self._scopes: list[tuple[ast.AST, set[str] | None]] = []
@@ -306,6 +318,23 @@ class State(ast.NodeVisitor):
             uses = self._uses[id(scope)] = _scan_names(scope)
         return uses
 
+    def _module_names(self) -> tuple[set[str], set[str]]:
+        """
+        The names bound exactly once in the module, and those declared
+        `global` or `nonlocal` anywhere in it.
+
+        Computed on first use, as only modules with inferred functions
+        need them.
+        """
+        if self._module_name_sets is None:
+            counts: dict[str, int] = {}
+            declared: set[str] = set()
+            if self._module is not None:
+                counts, declared = _binding_counts(self._module)
+            once = {name for name, count in counts.items() if count == 1}
+            self._module_name_sets = (once, declared)
+        return self._module_name_sets
+
     def _definition(self, name: str) -> Result:
         """The definition of `name` (None if it has none), resolved (see `Pending`)."""
         value = self.definitions.get(name)
@@ -362,7 +391,37 @@ class State(ast.NodeVisitor):
             or name in self.pandas_names
             or name in self._helpers
             or name in self._functions
+            or isinstance(self.definitions.get(name), FrameValue)
         )
+
+    def _mark_frame(self, name: str) -> None:
+        """Make `name` hold a frame with unknown columns (see `FrameValue`)."""
+        self.definitions[name] = FRAME
+        self._named_index.add(name)
+        self._named_columns.add(name)
+
+    def _is_frame_annotation(self, annotation: ast.expr | None) -> bool:
+        """Whether `annotation` is `pd.DataFrame`, possibly optional."""
+        match annotation:
+            case ast.Attribute(value=ast.Name(id=module), attr="DataFrame"):
+                return module in self.pandas_aliases
+            case ast.Name(id=name):
+                return self.pandas_names.get(name) == "DataFrame"
+            case ast.Constant(value=str(source)):
+                try:
+                    return self._is_frame_annotation(
+                        ast.parse(source, mode="eval").body
+                    )
+                except SyntaxError:
+                    return False
+            case ast.BinOp(left=left, op=ast.BitOr(), right=ast.Constant(value=None)):
+                return self._is_frame_annotation(left)
+            case ast.Subscript(
+                value=ast.Name(id="Optional") | ast.Attribute(attr="Optional"),
+                slice=inner,
+            ):
+                return self._is_frame_annotation(inner)
+        return False
 
     def _report(self, frame_name: str | None, diag: diagnostic.Diagnostic) -> None:
         """
@@ -465,6 +524,8 @@ class State(ast.NodeVisitor):
         else:
             self.dfs[target] = tracker
         value = self.definitions.get(source, _MISSING)
+        if isinstance(value, FrameValue):
+            value = self.definitions[source] = SHARED_FRAME
         if value is _MISSING:
             self.definitions.pop(target, None)
         else:

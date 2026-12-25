@@ -36,7 +36,7 @@ from typing import Self
 from frame_check_core import diagnostic
 from frame_check_core.analysis.dynamic_attributes import _dynamic_attributes
 from frame_check_core.analysis.reads import Reads
-from frame_check_core.analysis.syntax import _root_name
+from frame_check_core.analysis.syntax import _collect_bound_names, _root_name
 
 # Ensure pandas and dataframe handlers are registered
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
@@ -137,9 +137,20 @@ class Checker(Reads):
         self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        """A class rebinds its name; its methods aren't inferred."""
+        """
+        A class rebinds its name; its methods aren't inferred.
+
+        Names assigned in its body are its attributes: outside, they keep
+        what they held.
+        """
         self._functions.pop(node.name, None)
+        attributes: set[str] = set()
+        declared: set[str] = set()
+        _collect_bound_names(node.body, attributes, declared)
+        names = self._with_aliases(attributes - declared)
+        before = self._save_state(names)
         self.generic_visit(node)
+        self._load_state(names, before)
 
     def visit_arg(self, node: ast.arg) -> None:
         """Record function and lambda parameters as bound names."""
@@ -241,6 +252,8 @@ class Checker(Reads):
         self._try_dataframe_method(node.value, target=None)
         self._apply_inplace_axis_rename(node.value)
         self.generic_visit(node)
+        if isinstance(node.value, ast.Call):
+            self._forget_changed(node.value)
 
 
 if __name__ == "__main__":

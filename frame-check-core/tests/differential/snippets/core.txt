@@ -130,7 +130,7 @@ c = a if len(a) else b
 c["z"] = 1
 print(a["z"])
 
-### changed through a reference: decorated helper [known failure]
+### changed through a reference: decorated helper
 import functools
 def deco(f):
     @functools.wraps(f)
@@ -148,7 +148,7 @@ df = pd.DataFrame({"a": [1]})
 add(df)
 print(df["z"])
 
-### changed through a reference: helper with try finally [known failure]
+### changed through a reference: helper with try finally
 def add(d):
     try:
         d["z"] = 1
@@ -169,18 +169,18 @@ df = pd.DataFrame({"a": [1]})
 df["b"] = df["c"] = 0
 print(df["b"])
 
-### binding form: annotated rebinding [known failure]
+### binding form: annotated rebinding
 df = pd.DataFrame({"a": [1]})
 df: pd.DataFrame = pd.DataFrame({"b": [1]})
 print(df["b"])
 
-### binding form: class body frame [known failure]
+### binding form: class body frame
 df = pd.DataFrame({"a": [1]})
 class A:
     df = pd.DataFrame({"b": [1]})
 print(df["a"])
 
-### binding form: class body constant [known failure]
+### binding form: class body constant
 COL = "a"
 class Config:
     COL = "price"
@@ -250,12 +250,12 @@ with contextlib.suppress(Exception):
     df = pd.DataFrame({"b": [1]})
 print(df["a"])
 
-### dict unpacking: dict unpack [known failure]
+### dict unpacking: dict unpack
 base = {"x": [1]}
 df = pd.DataFrame({**base, "a": [1]})
 print(df["x"])
 
-### dict unpacking: agg unpack [known failure]
+### dict unpacking: agg unpack
 m = {"v": "sum"}
 df = pd.DataFrame({"k": [1], "v": [1], "w": [1]})
 out = df.groupby("k").agg({**m, "w": "sum"})
@@ -401,7 +401,7 @@ out = clean(df, True)
 df["n"] = 1
 print(out["n"])
 
-### index name: index name self reference [known failure]
+### index name: index name self reference
 df = pd.DataFrame({"a": [1], "c": [2]}).rename_axis("ix")
 df = pd.DataFrame({"c": df["c"]})
 print(df.reset_index()["ix"])
@@ -450,7 +450,7 @@ df.drop_duplicates(subset=["zz"])
 df = pd.DataFrame({"a": [1]})
 df["zz"] += 1
 
-### missed error: annotated [known failure]
+### missed error: annotated
 df: pd.DataFrame = pd.DataFrame({"a": [1]})
 df["zz"]
 

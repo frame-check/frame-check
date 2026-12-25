@@ -21,8 +21,17 @@ from frame_check_core.analysis.syntax import (
     _references_name,
 )
 from frame_check_core.extractors import extract, extract_single_column_ref
-from frame_check_core.handlers.models import DF, Pending, Result, Unknown, get_result
+from frame_check_core.handlers.models import (
+    DF,
+    FRAME,
+    FrameValue,
+    Pending,
+    Result,
+    Unknown,
+    get_result,
+)
 from frame_check_core.labels import is_label, literal_label
+from frame_check_core.tracker import Tracker
 
 
 class Assignment(Flow):
@@ -136,11 +145,15 @@ class Assignment(Flow):
         ):
             return
         df_name = target.value.id
+        names = get_result(value, self.definitions)
         tracker = self.dfs.get(df_name)
         if tracker is None:
-            return
+            if self.definitions.get(df_name) is not FRAME or not names:
+                return
+            # The columns of the frame weren't known, but now they are
+            tracker = Tracker.new_with_columns(df_name, columns=[])
+            self.dfs[df_name] = tracker
 
-        names = get_result(value, self.definitions)
         if isinstance(names, list) and all(is_label(n) for n in names):
             tracker.set_columns({n for n in names if is_label(n)})
             # A new flat, unnamed columns axis
@@ -233,6 +246,27 @@ class Assignment(Flow):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id in rebound:
                     self._forget(target.id)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        """
+        Handle `target: annotation = value` like `target = value`.
+
+        A name annotated as a DataFrame holds one, whatever the value.
+        """
+        self.visit(node.annotation)
+        if node.value is None:
+            # `x: int` alone doesn't bind anything
+            return
+        assign = ast.Assign(targets=[node.target], value=node.value)
+        self.visit_Assign(ast.copy_location(assign, node))
+        if (
+            isinstance(node.target, ast.Name)
+            and node.target.id not in self.dfs
+            and not isinstance(self.definitions.get(node.target.id), FrameValue)
+            and node.target.id not in self._declared
+            and self._is_frame_annotation(node.annotation)
+        ):
+            self._mark_frame(node.target.id)
 
     def _visit_assign(self, node: ast.Assign) -> None:
         """
@@ -417,8 +451,24 @@ class Assignment(Flow):
         self._walrus_bound.append(node.target.id)
 
     def _assign_name(self, target: ast.Name, value: ast.expr) -> None:
+        """Handle `name = value`, and note whether the value is a frame."""
+        name = target.id
+        is_frame = self._is_frame(value)
+        self._bind_value(target, value)
+        if isinstance(value, ast.Name):
+            # See _bind_alias
+            return
+        if is_frame and name not in self._declared:
+            self.definitions[name] = FRAME
+            if name not in self.dfs:
+                self._update_named_index(name, value)
+                self._update_named_columns(name, value)
+        elif isinstance(self.definitions.get(name), FrameValue):
+            del self.definitions[name]
+
+    def _bind_value(self, target: ast.Name, value: ast.expr) -> None:
         """
-        Handle `name = value`.
+        Bind the name `target` to `value`.
 
         The value is visited first, so reads in it are checked against the
         frames as they were before the assignment: in `df =
@@ -444,7 +494,10 @@ class Assignment(Flow):
         self.visit(target)
 
         # An alias: df2 = df is the same object as df
-        if isinstance(value, ast.Name) and value.id in self.dfs:
+        if isinstance(value, ast.Name) and (
+            value.id in self.dfs
+            or isinstance(self.definitions.get(value.id), FrameValue)
+        ):
             self._bind_alias(var_name, value.id)
             return
 

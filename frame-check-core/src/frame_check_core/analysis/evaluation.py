@@ -5,6 +5,7 @@ from collections.abc import Iterable
 
 from frame_check_core import diagnostic
 from frame_check_core.analysis.axis_names import _INDEX_KEY_METHODS
+from frame_check_core.analysis.frame_values import FRAME_FUNCTIONS, returns_new_frame
 from frame_check_core.analysis.index_names import IndexNames
 from frame_check_core.analysis.name_uses import _constant_labels
 from frame_check_core.analysis.selections import (
@@ -24,7 +25,13 @@ from frame_check_core.handlers.dataframe import (
     reset_index_result,
 )
 from frame_check_core.handlers.groupby import GroupBy, Indexed
-from frame_check_core.handlers.models import DF, PD, get_result, parse_args
+from frame_check_core.handlers.models import (
+    DF,
+    PD,
+    FrameValue,
+    get_result,
+    parse_args,
+)
 from frame_check_core.labels import Label, literal_label
 from frame_check_core.tracker import Tracker
 
@@ -194,6 +201,75 @@ class Evaluation(IndexNames):
         frame = self._eval_frame(expr)
         return None if frame is None else DF(frame[1], label=frame[0])
 
+    def _is_frame(self, expr: ast.expr) -> bool:
+        """
+        Whether `expr` can only be a DataFrame, even with unknown columns.
+
+        Known are the results of pandas functions, of functions of the
+        module annotated `-> pd.DataFrame`, and names holding such a frame
+        (see `FrameValue`), also after methods and selections that always
+        give a frame.
+        """
+        while True:
+            match expr:
+                case ast.Name(id=name):
+                    return name in self.dfs or isinstance(
+                        self.definitions.get(name), FrameValue
+                    )
+                case ast.NamedExpr(value=value):
+                    expr = value
+                case ast.Call(func=func) if (
+                    pandas_function := self._pandas_function(func)
+                ) is not None:
+                    return pandas_function[1] in FRAME_FUNCTIONS
+                case ast.Call(func=ast.Name(id=name)):
+                    return self._returns_frame(name)
+                case ast.Call(func=ast.Attribute(value=inner, attr=method)):
+                    if not returns_new_frame(expr, method):
+                        return False
+                    expr = inner
+                case ast.Subscript(value=inner, slice=ast.List()):
+                    expr = inner
+                case ast.Subscript(
+                    value=ast.Attribute(value=inner, attr="loc" | "iloc") | inner,
+                    slice=key,
+                ) if _row_mask(key):
+                    expr = inner
+                case _:
+                    return False
+
+    def _returns_frame(self, name: str) -> bool:
+        """Whether `name` is a function of the module annotated to return a frame."""
+        module = self._module
+        if module is None:
+            return False
+        if self._frame_functions is None:
+            self._frame_functions = {
+                stmt.name
+                for stmt in module.body
+                if isinstance(stmt, ast.FunctionDef)
+                and not stmt.decorator_list
+                and self._is_frame_annotation(stmt.returns)
+            }
+        return (
+            name in self._frame_functions
+            and self._scope_of(name) in (None, module)
+            and name in self._module_names()[0]
+        )
+
+    def _eval_selected(
+        self, expr: ast.expr, labels: list[Label] | None, suffix: str
+    ) -> tuple[str, set[Label]] | None:
+        """
+        Select columns from `expr`, a frame with unknown columns.
+
+        They may be missing, but the result has exactly these.
+        """
+        if not labels or not self._is_frame(expr):
+            return None
+        source = ast.unparse(expr)
+        return f"{source if len(source) <= 40 else '(...)'}{suffix}", set(labels)
+
     def _eval_frame(self, expr: ast.expr) -> tuple[str, set[Label]] | None:
         """
         Evaluate the columns of a DataFrame-valued expression.
@@ -291,7 +367,7 @@ class Evaluation(IndexNames):
                 # df[["A", "B"]]
                 frame = self._eval_frame(inner)
                 if frame is None:
-                    return None
+                    return self._eval_selected(inner, _constant_labels(elts), "[[...]]")
                 return self._select(frame, elts, expr, "[[...]]")
             case ast.Subscript(value=inner, slice=ast.Name() as key) if (
                 names := self._named_list(key)
@@ -299,7 +375,7 @@ class Evaluation(IndexNames):
                 # cols = ["A", "B"]; df[cols]
                 frame = self._eval_frame(inner)
                 if frame is None:
-                    return None
+                    return self._eval_selected(inner, names, "[[...]]")
                 return self._select_labels(frame, names, expr, "[[...]]")
             case ast.Subscript(
                 value=ast.Attribute(value=inner, attr="loc"),
@@ -308,7 +384,17 @@ class Evaluation(IndexNames):
                 # df.loc[rows, ["A", "B"]] / df.loc[rows, :]
                 frame = self._eval_frame(inner)
                 if frame is None:
-                    return None
+                    if not _selects_rows(row_selector):
+                        # One row: a Series
+                        return None
+                    match col_selector:
+                        case ast.List(elts=elts):
+                            selected = _constant_labels(elts)
+                        case ast.Name():
+                            selected = self._named_list(col_selector)
+                        case _:
+                            return None
+                    return self._eval_selected(inner, selected, ".loc[...]")
                 match col_selector:
                     case ast.List(elts=elts):
                         return self._select(frame, elts, expr, ".loc[...]")

@@ -46,6 +46,32 @@ d2 = pd.DataFrame({"k": [1, 2], "c": [5, 6]})
 d3 = pd.DataFrame({"a": [1, 2], "d": [7, 8]})
 """
 
+# With the feature "unknown": the same frames, but the checker can't know
+# their columns
+UNKNOWN_SETUP = """\
+def h_load(x: pd.DataFrame) -> pd.DataFrame:
+    return x.copy()
+df = pd.DataFrame(df.to_dict("list"))
+d2 = h_load(d2)
+d3: pd.DataFrame = eval("d3")
+"""
+UNKNOWN_EXPRESSIONS = [
+    '$v[["$c", "$e"]]',
+    '$v[["$c", "$e"]].copy()',
+    '$v.loc[:, ["$c", "$e"]]',
+    '$v.loc[$v["$c"] > 0, ["$c", "$e"]]',
+    '$v.sort_values("$c")[["$c"]]',
+    'h_load($v)',
+    'pd.DataFrame($v.to_dict("list"))',
+]  # fmt: skip
+UNKNOWN_STATEMENTS = [
+    '$v = $v[["$c", "$e"]]',
+    '$v.columns = list("abcdefgh")[:$v.shape[1]]',
+    '$v.columns = ["$c", "$e"]',
+    '$v.columns = ["$c", "$e", "z"]',
+    "$v = $v.T.T",
+]
+
 EXPRESSIONS = [
     '$v',
     '$v.copy()',
@@ -223,6 +249,7 @@ FEATURES = {
     "conditional": "conditional expressions",
     "maybe": "functions returning their argument on one path",
     "index-names": "naming the index",
+    "unknown": "frames with columns the checker doesn't know at first",
 }
 
 
@@ -246,6 +273,9 @@ class Generator:
             self.expressions += MAYBE_EXPRESSIONS * 4
         if "conditional" in features:
             self.expressions += CONDITIONAL_EXPRESSIONS * 4
+        if "unknown" in features:
+            self.expressions += UNKNOWN_EXPRESSIONS * 4
+            self.statements += UNKNOWN_STATEMENTS * 2
         if "index-names" in features:
             self.statements += INDEX_NAME_STATEMENTS
 
@@ -358,14 +388,17 @@ class Generator:
 Statements = list[list[str]]
 
 
-def assemble(statements: Statements) -> str:
+def assemble(statements: Statements, features: frozenset[str] = frozenset()) -> str:
     lines = [line for statement in statements for line in statement]
-    return PRELUDE + SETUP + "\n".join(lines) + "\n"
+    setup = SETUP + UNKNOWN_SETUP if "unknown" in features else SETUP
+    return PRELUDE + setup + "\n".join(lines) + "\n"
 
 
-def problem(statements: Statements, directory: Path) -> str | None:
+def problem(
+    statements: Statements, features: frozenset[str], directory: Path
+) -> str | None:
     """The difference on a program, or None if it's fine or doesn't run."""
-    code = assemble(statements)
+    code = assemble(statements, features)
     outcome = execute(code, directory, trace=True)
     return None if outcome.error is not None else difference(code, outcome)
 
@@ -383,7 +416,7 @@ def find_problem(
     statements: Statements = []
     for _ in range(size):
         candidate = [*statements, generator.statement()]
-        code = assemble(candidate)
+        code = assemble(candidate, features)
         outcome: Outcome = execute(code, directory, trace=True)
         if outcome.error is not None:
             continue
@@ -409,12 +442,14 @@ def _smaller(statements: Statements) -> list[Statements]:
     return smaller
 
 
-def minimize(statements: Statements, found: str, directory: Path) -> Statements:
+def minimize(
+    statements: Statements, found: str, features: frozenset[str], directory: Path
+) -> Statements:
     """Remove what isn't needed for the same kind of difference."""
     kind = found.partition(":")[0]
     while True:
         for candidate in _smaller(statements):
-            other = problem(candidate, directory)
+            other = problem(candidate, features, directory)
             if other is not None and other.startswith(kind):
                 statements = candidate
                 break
