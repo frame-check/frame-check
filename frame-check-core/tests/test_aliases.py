@@ -106,7 +106,7 @@ def test_no_false_positive(body: str):
         # Aliases survive try and match
         (
             (
-                'df2 = df\ntry:\n    f(df)\nexcept E:\n    print(df2["a"])\n'
+                'df2 = df\ntry:\n    f()\nexcept E:\n    print(df2["a"])\n'
                 'df2["b"] = 1\nprint(df["b"], df["q"])\n'
             ),
             "q",

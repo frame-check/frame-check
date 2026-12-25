@@ -146,11 +146,16 @@ def _wrong_schemas(checker: Checker, names: dict[str, Any]) -> list[str]:
             continue
         if not isinstance(value, pd.DataFrame):
             found.append(f"{name} is tracked as a frame, but is a {type(value)}")
-        elif missing := set(value.columns) - set(tracker.columns):
+        # With several levels, df["a"] selects from the first
+        elif missing := set(value.columns.get_level_values(0)) - set(tracker.columns):
             found.append(f"{name} also has columns {sorted(map(repr, missing))}")
         elif tracker.index is not None and tracker.index != tuple(value.index.names):
             found.append(f"{name} has the index {tuple(value.index.names)}")
-        elif tracker.order is not None and tracker.order != tuple(value.columns):
+        elif (
+            tracker.order is not None
+            and value.columns.nlevels == 1
+            and tracker.order != tuple(value.columns)
+        ):
             found.append(f"{name} has its columns in the order {tuple(value.columns)}")
     return found
 

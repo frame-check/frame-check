@@ -2,6 +2,7 @@
 
 import ast
 from collections.abc import Callable
+from typing import Any
 
 from frame_check_core.labels import Label, literal_label
 
@@ -190,3 +191,72 @@ def _references_name(node: ast.AST, name: str) -> bool:
     return any(
         isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
     )
+
+
+# Nodes binding names, besides ast.Name (see _binding_counts)
+_BINDING_NODES = frozenset(
+    {
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.arg,
+        ast.Import,
+        ast.ImportFrom,
+        ast.Global,
+        ast.Nonlocal,
+        ast.ExceptHandler,
+        ast.MatchAs,
+        ast.MatchStar,
+        ast.MatchMapping,
+    }
+)
+
+
+def _binding_counts(tree: ast.AST) -> tuple[dict[str, int], set[str]]:
+    """
+    How many times each name is bound (or declared global or nonlocal)
+    anywhere in `tree`, and the names declared global or nonlocal.
+    """
+    counts: dict[str, int] = {}
+    declared: set[str] = set()
+    # Like ast.walk, but quicker: most nodes have no names
+    pending: list[Any] = [tree]
+    while pending:
+        node = pending.pop()
+        cls = type(node)
+        if cls is ast.Name:
+            if type(node.ctx) is not ast.Load:
+                counts[node.id] = counts.get(node.id, 0) + 1
+            continue
+        if cls is ast.Constant:
+            continue
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if type(value) is list:
+                pending += [item for item in value if isinstance(item, ast.AST)]
+            elif isinstance(value, ast.AST):
+                pending.append(value)
+        if cls not in _BINDING_NODES:
+            continue
+        names: list[str] = []
+        match node:
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names = [name]
+            case ast.ClassDef(name=name):
+                names = [name]
+            case ast.arg(arg=name):
+                names = [name]
+            case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+                names = [a.asname or a.name.partition(".")[0] for a in aliases]
+            case ast.Global(names=global_names) | ast.Nonlocal(names=global_names):
+                names = list(global_names)
+                declared.update(global_names)
+            case ast.ExceptHandler(name=str() as name):
+                names = [name]
+            case ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
+                names = [name]
+            case ast.MatchMapping(rest=str() as name):
+                names = [name]
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+    return counts, declared

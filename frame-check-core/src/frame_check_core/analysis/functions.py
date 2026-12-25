@@ -1,6 +1,7 @@
 """Analyse functions, comprehensions and calls of the module's own helpers."""
 
 import ast
+import builtins
 from collections.abc import Iterator
 from functools import partial
 from typing import Self
@@ -14,7 +15,13 @@ from frame_check_core.analysis.syntax import (
     _walrus_targets,
 )
 from frame_check_core.call_binding import bind_arguments
-from frame_check_core.handlers.models import LoopLabels, Pending, Result, get_result
+from frame_check_core.handlers.models import (
+    FrameValue,
+    LoopLabels,
+    Pending,
+    Result,
+    get_result,
+)
 from frame_check_core.labels import is_label
 from frame_check_core.tracker import Relaxed, Strict, Tracker
 
@@ -78,40 +85,6 @@ def _always_exits(stmts: list[ast.stmt]) -> bool:
     return False
 
 
-def _binding_counts(tree: ast.AST) -> tuple[dict[str, int], set[str]]:
-    """
-    How many times each name is bound (or declared global or nonlocal)
-    anywhere in `tree`, and the names declared global or nonlocal.
-    """
-    counts: dict[str, int] = {}
-    declared: set[str] = set()
-    for node in ast.walk(tree):
-        names: list[str] = []
-        match node:
-            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
-                names = [name]
-            case ast.ClassDef(name=name):
-                names = [name]
-            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
-                names = [name]
-            case ast.arg(arg=name):
-                names = [name]
-            case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
-                names = [a.asname or a.name.partition(".")[0] for a in aliases]
-            case ast.Global(names=global_names) | ast.Nonlocal(names=global_names):
-                names = list(global_names)
-                declared.update(global_names)
-            case ast.ExceptHandler(name=str() as name):
-                names = [name]
-            case ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
-                names = [name]
-            case ast.MatchMapping(rest=str() as name):
-                names = [name]
-        for name in names:
-            counts[name] = counts.get(name, 0) + 1
-    return counts, declared
-
-
 def _merge_returns(returns: list[_FrameSchema | None]) -> _FrameSchema | None:
     """
     The frame a function returns, from the frames of its `return`s.
@@ -137,6 +110,10 @@ def _merge_returns(returns: list[_FrameSchema | None]) -> _FrameSchema | None:
 def _label_like(value: Result) -> bool:
     """Whether a definition may be used as labels (a label, list or dict)."""
     return is_label(value) or isinstance(value, (list, dict, Pending))
+
+
+# Functions that don't change a frame passed to them
+_READ_ONLY_FUNCTIONS = frozenset({*dir(builtins), "display", "pprint", "show"})
 
 
 class Functions(Evaluation):
@@ -239,6 +216,7 @@ class Functions(Evaluation):
         if not exits:
             child._record_exit(None)
         self._apply_effects(child, sources)
+        self._applied_calls.add(key)
         result = _merge_returns(child._returns) if exits and child._returns else None
         if result is not None and child._returned_aliases:
             aliases = set(child._returned_aliases)
@@ -273,6 +251,28 @@ class Functions(Evaluation):
         self._calls[key] = result
         return result
 
+    def _forget_changed(self, call: ast.Call) -> None:
+        """
+        Stop tracking the frames that the statement `f(df)` may change.
+
+        A function called without using its result may well be called to add
+        columns to its argument. Only the calls likely to do so count:
+        `f(df)` and `self.f(df)`, but not `print(df)` or `model.fit(df)`.
+        """
+        if id(call) in self._applied_calls:
+            return
+        match call.func:
+            case ast.Name(id=name):
+                if name in _READ_ONLY_FUNCTIONS or name.startswith("assert"):
+                    return
+            case ast.Attribute(value=ast.Name(id="self" | "cls")):
+                pass
+            case _:
+                return
+        for arg in (*call.args, *(kw.value for kw in call.keywords)):
+            if isinstance(arg, ast.Name) and arg.id in self.dfs:
+                self._untrack(arg.id)
+
     def _helper_scope(
         self,
         fn: ast.FunctionDef,
@@ -287,6 +287,7 @@ class Functions(Evaluation):
         child._active = (*self._active, fn)
         child._module = self._module
         child._module_name_sets = self._module_name_sets
+        child._frame_functions = self._frame_functions
         child._dynamic_attributes = self._dynamic_attributes
         local = _function_locals(fn)
         child._scopes = [(fn, local)]
@@ -303,7 +304,10 @@ class Functions(Evaluation):
         owners: dict[int, str] = {}
         for param, arg in args.items():
             if param not in frames:
-                child.definitions[param] = get_result(arg, self.definitions)
+                if self._is_frame(arg):
+                    child._mark_frame(param)
+                else:
+                    child.definitions[param] = get_result(arg, self.definitions)
                 continue
             schema = frames[param]
             if param in sources:
@@ -423,8 +427,14 @@ class Functions(Evaluation):
         saved_returns, saved_direct = self._returns, self._direct
         self._returns = [] if inferable else None
         self._direct = {id(stmt) for stmt in node.body}
+        parameters = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        frames = {
+            arg.arg
+            for arg in parameters
+            if arg.annotation is not None and self._is_frame_annotation(arg.annotation)
+        }
         try:
-            self._visit_scope(node, local_names, deferred=True)
+            self._visit_scope(node, local_names, deferred=True, frames=frames)
             returns = self._returns
         finally:
             self._returns, self._direct = saved_returns, saved_direct
@@ -508,23 +518,6 @@ class Functions(Evaluation):
             for child in ast.walk(stmt)
         )
 
-    def _module_names(self) -> tuple[set[str], set[str]]:
-        """
-        The names bound exactly once in the module, and those declared
-        `global` or `nonlocal` anywhere in it.
-
-        Computed on first use, as only modules with inferred functions
-        need them.
-        """
-        if self._module_name_sets is None:
-            counts: dict[str, int] = {}
-            declared: set[str] = set()
-            if self._module is not None:
-                counts, declared = _binding_counts(self._module)
-            once = {name for name, count in counts.items() if count == 1}
-            self._module_name_sets = (once, declared)
-        return self._module_name_sets
-
     def visit_Lambda(self, node: ast.Lambda) -> None:
         """
         Analyze a lambda with its parameters shadowing enclosing frames.
@@ -573,6 +566,7 @@ class Functions(Evaluation):
         *,
         deferred: bool,
         loop_labels: dict[str, LoopLabels] | None = None,
+        frames: set[str] | None = None,
     ) -> None:
         """
         Visit `node` in a nested scope where `local_names` shadow outer frames.
@@ -589,6 +583,7 @@ class Functions(Evaluation):
                 the code runs.
             loop_labels: Definitions of comprehension targets taking known
                 labels (see `_visit_comprehension`).
+            frames: Parameters holding frames with unknown columns.
         """
         saved_dfs, saved_definitions, saved_quiet = (
             self.dfs,
@@ -610,7 +605,10 @@ class Functions(Evaluation):
             self._quiet = saved_quiet - local_names
         self.dfs = visible
         self.definitions = {
-            k: v for k, v in saved_definitions.items() if k not in local_names
+            k: v
+            for k, v in saved_definitions.items()
+            # A frame may be rebound to something else before the code runs
+            if k not in local_names and not (deferred and isinstance(v, FrameValue))
         }
         saved_functions = self._functions
         # A function body may run after enclosing functions are rebound, so
@@ -640,6 +638,8 @@ class Functions(Evaluation):
             self._scopes.append((node, local_names))
         if loop_labels:
             self.definitions.update(loop_labels)
+        for name in frames or ():
+            self._mark_frame(name)
         try:
             self.generic_visit(node)
         finally:

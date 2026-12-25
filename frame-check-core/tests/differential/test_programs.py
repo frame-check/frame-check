@@ -24,6 +24,8 @@ BATCH = 50
             ("flow", 0, 200),
             ("helpers", 0, 200),
             ("flow,helpers", 0, 300),
+            ("unknown", 0, 200),
+            ("unknown,flow", 0, 200),
         ]
         for seed in range(first, last, BATCH)
     ],
@@ -33,7 +35,7 @@ def test_random_programs(features: str, first_seed: int, tmp_path: Path):
     for seed in range(first_seed, first_seed + BATCH):
         if (result := find_problem(seed, enabled, tmp_path)) is not None:
             statements, found = result
-            code = assemble(minimize(statements, found, tmp_path))
+            code = assemble(minimize(statements, found, enabled, tmp_path), enabled)
             pytest.fail(f"seed {seed}: {found}\n\n{code}")
 
 

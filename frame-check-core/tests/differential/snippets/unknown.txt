@@ -1,0 +1,261 @@
+### select from a file
+df = pd.read_csv("abc.csv")
+df = df[["a", "b"]]
+df["c"]
+### select from a file, fine
+df = pd.read_csv("abc.csv")
+df = df[["a", "b"]]
+df["z"] = df["a"] + df["b"]
+df["z"]
+### read before selecting
+df = pd.read_csv("abc.csv")
+df["c"]
+df = df[["a", "b"]]
+### chained selection
+df = pd.read_csv("abc.csv").dropna().sort_values("a")[["a", "b"]].copy()
+df["c"]
+### selection after a mask
+df = pd.read_csv("abc.csv")
+df = df[df["a"] > 1][["a"]]
+df["b"]
+### selection with loc
+df = pd.read_csv("abc.csv")
+df = df.loc[df["a"] > 1, ["a", "b"]]
+df["c"]
+### selection of one row with loc
+df = pd.read_csv("abc.csv").set_index("c")
+row = df.loc[5, ["a", "b"]]
+row = row.rename({"a": "x"})
+row["x"]
+### selection with a list variable
+df = pd.read_csv("abc.csv")
+cols = ["a", "b"]
+df = df[cols]
+df["c"]
+### selection with a list changed later
+df = pd.read_csv("abc.csv")
+cols = ["a", "b"]
+cols.append("c")
+df = df[cols]
+df["c"]
+### columns replaced
+df = pd.read_csv("abc.csv")
+df.columns = ["x", "y", "z"]
+df["x"]
+df["a"]
+### columns replaced, with an alias
+df = pd.read_csv("abc.csv")
+d2 = df
+df.columns = ["x", "y", "z"]
+d2["new"] = 1
+df["new"]
+### columns replaced, with an earlier alias
+df = pd.read_csv("abc.csv")
+d2 = df
+d2 = d2.copy()
+df.columns = ["x", "y", "z"]
+d2["a"]
+df["x"]
+### columns replaced through an alias in a branch
+df = pd.read_csv("abc.csv")
+if len(df) > 1:
+    d2 = df
+else:
+    d2 = df.copy()
+df.columns = ["x", "y", "z"]
+d2["new"] = 1
+df["new"]
+### chained targets
+df = d2 = pd.read_csv("abc.csv")
+df.columns = ["x", "y", "z"]
+d2["new"] = 1
+df["new"]
+### columns replaced in one branch
+df = pd.read_csv("abc.csv")
+if len(df) > 100:
+    df.columns = ["x", "y", "z"]
+df["a"]
+### selected in one branch
+df = pd.read_csv("abc.csv")
+if len(df) > 100:
+    df = df[["a"]]
+df["c"]
+### selected in both branches
+df = pd.read_csv("abc.csv")
+if len(df) > 100:
+    df = df[["a"]]
+else:
+    df = df[["b"]]
+df["b"]
+df["c"]
+### selected in a loop
+df = pd.read_csv("abc.csv")
+for i in range(2):
+    df["c"]
+    if i == 1:
+        df = df[["a"]]
+### rebound to a dict
+df = pd.read_csv("abc.csv")
+df = {"x": 1}
+df["x"]
+### rebound to a series
+df = pd.read_csv("abc.csv")
+df = df["a"]
+df = df.rename({0: "first", 1: "second"})[["first", "second"]]
+df = df.rename({"first": "x"})
+df["x"]
+### popped series
+df = pd.read_csv("abc.csv")[["a", "b"]]
+df = df.pop("a")
+df.index = ["p", "q"]
+df = df[["p", "q"]].rename({"p": "x"})
+df["x"]
+### two header rows
+import io
+df = pd.read_csv(io.StringIO("a,a,b\nx,y,x\n1,2,3\n"), header=[0, 1])
+df = df[["a"]]
+df["a"]
+df[("a", "x")]
+### named index restored
+df = pd.read_csv("abc.csv", index_col="c")
+df = df[["a", "b"]].reset_index()
+df["c"]
+### index set in place
+df = pd.read_csv("abc.csv")
+df.set_index("c", inplace=True)
+df = df[["a", "b"]].reset_index()
+df["c"]
+### index set before selecting
+df = pd.read_csv("abc.csv").set_index("c")
+df = df[["a", "b"]].reset_index()
+df["c"]
+### index name used as a key
+df = pd.read_csv("abc.csv").set_index("c")
+df = df[["a", "b"]]
+df.groupby("c").sum()
+df.sort_values("c")
+### annotated parameter
+def f(df: pd.DataFrame):
+    df = df[["a", "b"]]
+    return df["c"]
+f(pd.read_csv("abc.csv"))
+### annotated parameter, fine
+def f(df: pd.DataFrame, extra: "pd.DataFrame | None" = None):
+    if extra is None:
+        extra = df
+    df = df[["a", "b"]]
+    df["c"] = extra["c"]
+    return df["c"]
+f(pd.read_csv("abc.csv"))
+### annotated variadic parameter
+def f(*df: pd.DataFrame, **frames: pd.DataFrame):
+    df = df[0]
+    return df["c"], frames["x"]["c"]
+f(pd.read_csv("abc.csv"), x=pd.read_csv("abc.csv"))
+### annotated parameter hiding a frame
+df = pd.read_csv("abc.csv")[["a"]]
+def f(df: pd.DataFrame):
+    return df["c"]
+f(pd.read_csv("abc.csv"))
+### annotated return
+def load() -> pd.DataFrame:
+    return eval("pd.read_csv('abc.csv')")
+df = load()[["a", "b"]]
+df["c"]
+### annotated return, redefined
+def load() -> pd.DataFrame:
+    return eval("pd.read_csv('abc.csv')")
+def load():
+    return pd.Series([1, 2], index=["a", "b"])
+df = load()[["a", "b"]].rename({"a": "x"})
+df["x"]
+### annotated return, hidden by a local
+def load() -> pd.DataFrame:
+    return eval("pd.read_csv('abc.csv')")
+def f(load):
+    s = load()[["a", "b"]].rename({"a": "x"})
+    return s["x"]
+f(lambda: pd.Series([1, 2], index=["a", "b"]))
+### annotated variable
+df: pd.DataFrame = eval("pd.read_csv('abc.csv')")
+df = df[["a", "b"]]
+df["c"]
+### annotated subscript
+df = pd.read_csv("abc.csv")[["a"]]
+df["z"]: int = 1
+df["z"]
+### rebound before the function runs
+df = pd.read_csv("abc.csv")
+def f():
+    s = df[["a", "b"]].rename({"a": "x"})
+    return s["x"]
+df = pd.Series([1, 2], index=["a", "b"])
+f()
+### function adding a column
+def setup():
+    global add
+    def add(x):
+        x["new"] = 1
+setup()
+df = pd.read_csv("abc.csv")[["a", "b"]]
+add(df)
+df["new"]
+### rows from a comprehension
+df = pd.DataFrame([{"a": i, "b": 0} for i in range(3)])
+df["a"]
+df["c"]
+### rows from a comprehension with computed keys
+a = "x"
+df = pd.DataFrame([{a: 1} for a in ["p", "q"]])
+df["p"]
+### rows from a comprehension with more keys
+more = {"c": 1}
+df = pd.DataFrame([{"a": i, **more} for i in range(3)])
+df["c"]
+### rows changed after the comprehension
+rows = [{"a": i} for i in range(3)]
+for row in rows:
+    row["b"] = 1
+df = pd.DataFrame(rows)
+df["b"]
+### rows added after the comprehension
+rows = [{"a": i} for i in range(3)]
+rows.append({"b": 1})
+df = pd.DataFrame(rows)
+df["b"]
+### class attribute
+df = pd.read_csv("abc.csv")
+class A:
+    df = pd.read_csv("abc.csv")[["a"]]
+df["c"]
+### concatenated files
+df = pd.concat([pd.read_csv(p) for p in ["abc.csv", "abc.csv"]])
+df = df[["a", "b"]]
+df["c"]
+### merged files
+df = pd.read_csv("abc.csv").merge(pd.read_csv("abc.csv"), on="a")
+df = df[["a", "b_x"]]
+df["b"]
+### rename after selecting
+df = pd.read_csv("abc.csv")[["a", "b"]].rename(columns={"a": "x"})
+df["x"]
+df["a"]
+### names changed by a function
+df = pd.read_csv("abc.csv")
+df.columns = [c.upper() for c in df.columns]
+df["A"]
+df = df[["A"]]
+df["B"]
+### try block
+try:
+    df = pd.read_csv("abc.csv")[["a"]]
+except FileNotFoundError:
+    df = pd.DataFrame({"c": [1]})
+df["c"] if "c" in df else None
+df["z"]
+### swapped [known failure]
+df, d2 = pd.read_csv("abc.csv"), {"x": 1}
+df, d2 = d2, df
+df["x"]
+d2 = d2[["a"]]
+d2["c"]

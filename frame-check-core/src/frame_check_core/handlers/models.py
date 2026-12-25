@@ -1,7 +1,7 @@
 import ast
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import ClassVar, Union
+from typing import Any, ClassVar, Union
 
 from ..diagnostic import IllegalAccess
 from ..labels import Label, literal_label
@@ -39,6 +39,27 @@ class LoopLabels:
 
     labels: tuple[Label, ...]
     checked: bool
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FrameValue:
+    """
+    A DataFrame whose columns may not be known, e.g. `pd.read_csv(path)`.
+
+    Like `LoopLabels`, it isn't a value for handlers: `get_value` resolves
+    the variable to Unknown. The checker uses it to know that selecting
+    columns (`df[["a", "b"]]`) gives a frame with exactly these.
+
+    `shared` is whether another name may hold the same object, which can
+    then change through it. There is one instance of each, so that states
+    holding both don't merge.
+    """
+
+    shared: bool
+
+
+FRAME = FrameValue(shared=False)
+SHARED_FRAME = FrameValue(shared=True)
 
 
 class TupleValue(list):
@@ -109,6 +130,7 @@ Result = Union[
     list,
     ColumnLambda,
     LoopLabels,
+    FrameValue,
     Pending,
     "PD",
     "PDMethod",
@@ -189,15 +211,17 @@ def get_value(
             value = definitions.get(name, Unknown)
             if isinstance(value, Pending):
                 value = value.resolve()
-            return Unknown if isinstance(value, LoopLabels) else value
+            return Unknown if isinstance(value, (LoopLabels, FrameValue)) else value
 
         case ast.JoinedStr(values=values):
             return _format_fstring(values, definitions)
 
         case ast.Dict(keys=keys, values=values):
-            result_dict = {}
+            result_dict: dict[Any, Result] = {}
             for key_node, value_node in zip(keys, values):
                 if key_node is None:
+                    # {**other, "A": 1}: it may have any other key
+                    result_dict[Unknown] = Unknown
                     continue
                 key = get_value(key_node, definitions, frames)
                 if isinstance(key, (list, dict)) or isinstance(key_node, ast.UnaryOp):
@@ -208,6 +232,14 @@ def get_value(
                 value = get_value(value_node, definitions, frames)
                 result_dict[key] = value
             return result_dict
+
+        case ast.ListComp(elt=ast.Dict(keys=keys)) if all(
+            isinstance(key, ast.Constant) for key in keys
+        ):
+            # [{"A": x, "B": 0} for x in xs]: rows, all with the same keys
+            return [
+                dict.fromkeys((get_value(k, definitions) for k in keys if k), Unknown)
+            ]
 
         case ast.Lambda(args=ast.arguments(args=[ast.arg(arg=param)]), body=body) if (
             not node.args.posonlyargs

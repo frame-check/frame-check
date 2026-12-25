@@ -1,6 +1,6 @@
 More forms of the programs in core.txt, and patterns that work. See test_snippets.py.
 
-### class body leaks const [known failure]
+### class body leaks const
 c = "a"
 class A:
     c = "zzz"
@@ -72,17 +72,17 @@ def df():
     return 1
 print(df.__name__, df())
 
-### annassign const [known failure]
+### annassign const
 c = "zz"
 c: str = "a"
 df = pd.DataFrame({"a": [1]})
 print(df[c])
 
-### annassign miss [known failure]
+### annassign miss
 df: pd.DataFrame = pd.DataFrame({"a": [1]})
 df["b"]
 
-### annassign column [known failure]
+### annassign column
 df = pd.DataFrame({"a": [1]})
 df["b"]: pd.Series = 1
 print(df["b"])
@@ -240,28 +240,28 @@ df = pd.DataFrame({"a": [1]})
 df["z"]
 pd = _old
 
-### dict unpack constructor var [known failure]
+### dict unpack constructor var
 base = {"x": [1]}
 data = {**base, "a": [1]}
 df = pd.DataFrame(data)
 print(df["x"])
 
-### dict unpack in assign [known failure]
+### dict unpack in assign
 m = {"x": 1}
 df = pd.DataFrame({"a": [1]}).assign(**{**m, "y": 2})
 print(df["x"])
 
-### dict unpack in rename [known failure]
+### dict unpack in rename
 m = {"a": "z"}
 df = pd.DataFrame({"a": [1], "b": [2]}).rename(columns={**m, "b": "y"})
 print(df["z"])
 
-### dict unpack records [known failure]
+### dict unpack records
 base = {"x": 1}
 df = pd.DataFrame([{**base, "a": 1}])
 print(df["x"])
 
-### dict unpack agg [known failure]
+### dict unpack agg
 m = {"a": "sum"}
 df = pd.DataFrame({"k": [1], "a": [1], "b": [2]})
 r = df.groupby("k").agg({**m, "b": "sum"})
@@ -714,7 +714,7 @@ def addz(d):
 list(map(addz, [a]))
 print(a["z"])
 
-### decorated helper mutates [known failure]
+### decorated helper mutates
 import functools
 def deco(f):
     @functools.wraps(f)
@@ -735,7 +735,7 @@ a = pd.DataFrame({"a": [1]})
 P().addz(a)
 print(a["z"])
 
-### constructor mutates [known failure]
+### constructor mutates
 class P:
     def __init__(self, d):
         d["z"] = 1
@@ -743,7 +743,7 @@ a = pd.DataFrame({"a": [1]})
 P(a)
 print(a["z"])
 
-### try finally helper mutates [known failure]
+### try finally helper mutates
 def addz(d):
     try:
         d["z"] = 1
@@ -753,7 +753,7 @@ a = pd.DataFrame({"a": [1]})
 addz(a)
 print(a["z"])
 
-### nested helper mutates [known failure]
+### nested helper mutates
 def main():
     def addz(d):
         d["z"] = 1
@@ -762,7 +762,7 @@ def main():
     print(a["z"])
 main()
 
-### helper varargs mutates [known failure]
+### helper varargs mutates
 def addz(*ds):
     for d in ds: d["z"] = 1
 a = pd.DataFrame({"a": [1]})
@@ -778,7 +778,7 @@ b = pd.DataFrame({"a": [1]})
 addz([a, b])
 print(a["z"])
 
-### helper kwargs mutates [known failure]
+### helper kwargs mutates
 def addz(**kw):
     kw["d"]["z"] = 1
 a = pd.DataFrame({"a": [1]})
@@ -811,21 +811,21 @@ a = pd.DataFrame({"a": [1]})
 for _ in addz(a): pass
 print(a["z"])
 
-### helper redefined twice mutates [known failure]
+### helper redefined twice mutates
 def addz(d): pass
 def addz(d): d["z"] = 1
 a = pd.DataFrame({"a": [1]})
 addz(a)
 print(a["z"])
 
-### conditional def mutates [known failure]
+### conditional def mutates
 if True:
     def addz(d): d["z"] = 1
 a = pd.DataFrame({"a": [1]})
 addz(a)
 print(a["z"])
 
-### unknown lib function mutates [known failure]
+### unknown lib function mutates
 from operator import setitem
 a = pd.DataFrame({"a": [1]})
 def main():
@@ -2224,7 +2224,7 @@ class P:
 df = pd.DataFrame({"a": [1]})
 print(df[name])
 
-### enum shadows [known failure]
+### enum shadows
 import enum
 A = "a"
 class E(enum.Enum):
