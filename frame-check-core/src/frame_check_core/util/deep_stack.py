@@ -6,8 +6,9 @@ from collections.abc import Callable
 
 # Enough for expressions and `elif` chains of about 5,000 levels, close to
 # what Python's own parser accepts. The stack is only reserved, not used.
+# On Windows it has to be smaller than 256 MB.
 _RECURSION_LIMIT = 20_000
-_STACK_SIZE = 256 * 1024 * 1024
+_STACK_SIZE = 128 * 1024 * 1024
 
 # The two settings are global
 _lock = threading.Lock()
