@@ -87,6 +87,10 @@ uv run mypy . --check-untyped-defs --exclude scripts
 uv run ruff check --output-format=github .
 uv run ruff format --diff
 
+# Check a change against real projects (downloaded once, only parsed)
+uv run scripts/check_projects.py --against main
+uv run scripts/check_projects.py --against main --misspell
+
 # Or use just commands
 just test          # alias: just t
 just docs          # alias: just d
