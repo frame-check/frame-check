@@ -9,6 +9,7 @@ The `frame-check-core` package is built around these key components:
 ```
 frame-check-core/
 ├── checker.py          # Main AST visitor (entry point)
+├── analysis/           # The layers of the visitor: flow, assignments, reads, ...
 ├── tracker.py          # Column dependency tracking
 ├── refs.py             # Type guards and ColumnRef dataclass
 ├── handlers/           # Operation handlers (what columns are CREATED/MODIFIED)

@@ -18,6 +18,15 @@ frame-check/
 ├── frame-check-core/          # Core type checker package
 │   ├── src/frame_check_core/
 │   │   ├── checker.py         # Main AST visitor (entry point)
+│   │   ├── analysis/          # The layers of the visitor (see its __init__.py)
+│   │   │   ├── state.py       # Tracked frames and names, walking the code
+│   │   │   ├── constant_labels.py  # Labels held by names and expressions
+│   │   │   ├── index_names.py # Whether the index or columns axis is named
+│   │   │   ├── evaluation.py  # Expressions to the columns they produce
+│   │   │   ├── functions.py   # Functions, comprehensions, helper calls
+│   │   │   ├── flow.py        # Branches, loops, try blocks
+│   │   │   ├── assignment.py  # Assignments and deletions
+│   │   │   └── reads.py       # Checks of the columns that are read
 │   │   ├── tracker.py         # Column dependency tracking
 │   │   ├── refs.py            # Type guards and ColumnRef dataclass
 │   │   ├── handlers/          # Operation handlers (column state changes)
@@ -38,6 +47,7 @@ frame-check/
 │       ├── extractors/         # Extractor tests
 │       ├── config/             # Config tests
 │       ├── diagnostic/         # Diagnostic tests
+│       ├── differential/       # Compares the checker with real pandas
 │       └── util/               # Utility tests
 ├── frame-check-lsp/           # Language Server Protocol implementation
 │   └── src/frame_check_lsp/   # LSP server code
@@ -236,6 +246,7 @@ The CI runs on Python 3.12, 3.13, 3.14 across ubuntu, macos, windows:
 | File | Purpose |
 |------|---------|
 | `frame-check-core/src/frame_check_core/checker.py` | Main AST visitor |
+| `frame-check-core/src/frame_check_core/analysis/` | The visitor's layers |
 | `frame-check-core/src/frame_check_core/tracker.py` | Column tracking |
 | `frame-check-core/src/frame_check_core/handlers/models.py` | Handler registries |
 | `frame-check-core/src/frame_check_core/extractors/registry.py` | Extractor registry |
