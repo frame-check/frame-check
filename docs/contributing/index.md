@@ -4,7 +4,7 @@ Welcome! This section covers how to extend and contribute to frame-check.
 
 ## Architecture Overview
 
-The `frame-check-core` package is built around these key components:
+The `frame-check` package, in `frame-check-core/`, is built around these key components:
 
 ```
 frame-check-core/

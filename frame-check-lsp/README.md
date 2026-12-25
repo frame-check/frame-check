@@ -1,21 +1,19 @@
-# Frame Check LSP
+# frame-check-lsp
 
-A Language Server Protocol (LSP) implementation for frame-check.
+The language server of [frame-check](https://pypi.org/project/frame-check/), which
+finds pandas DataFrame columns that don't exist before your code runs.
 
-## Features
-
-- **Real-time error detection**: Identifies when you're trying to access columns that don't exist in your DataFrame
-- **Detailed error messages**: Shows exactly where the DataFrame was defined and what columns are available
-- **Editor integration**: Works with any LSP-compatible editor (VS Code, Neovim, Emacs, etc.)
+- **Diagnostics** while you type, with the columns that are available
+- **Quick fixes** for misspelled columns
+- **Hover** over a DataFrame to see its columns
 
 ## Installation
 
-### Development Installation
-
-To install for development:
-
-```bash
-uv tool install . -e
+```sh
+uv tool install frame-check-lsp     # or: pip install frame-check-lsp
 ```
 
-This will install the package in editable mode, allowing you to make changes to the code and see them reflected immediately.
+This installs the `frame-check-lsp` command, which talks to the editor over standard
+input and output. See [the documentation](https://frame-check.github.io/frame-check/editor/)
+for VS Code and Zed. Other editors can start it as the language server for Python
+files, next to the one you already use.

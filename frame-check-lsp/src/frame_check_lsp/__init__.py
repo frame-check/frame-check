@@ -1,5 +1,6 @@
 import contextlib
 import sys
+from importlib import metadata
 
 from frame_check_core import Checker
 from frame_check_core.diagnostic import Diagnostic
@@ -11,7 +12,7 @@ from pygls.cli import start_server
 from pygls.lsp.server import LanguageServer
 from pygls.workspace import PositionCodec
 
-server = LanguageServer("frame-check-lsp", "v0.1")
+server = LanguageServer("frame-check-lsp", metadata.version("frame-check-lsp"))
 fc = Checker()
 
 # Published diagnostics with the edit that fixes them, for code actions

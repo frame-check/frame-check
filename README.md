@@ -78,12 +78,19 @@ example.py:12:10: Column 'customer_id' does not exist on DataFrame 'df'.
 
 If frame-check is wrong about a line, add a `# frame-check: ignore` comment to it. See [the documentation](https://frame-check.github.io/frame-check/usage/) for the options, the exit status and the configuration.
 
+## Installation
+
+```sh
+uv tool install frame-check       # the command
+uv tool install frame-check-lsp   # the language server, for editors
+```
+
 ## Key Benefits
 
 - 🚀 **Catch errors early** - Find column access issues during development, not production
 - 🧠 **Smart tracking** - Understands DataFrame transformations like `groupby()`, `assign()`, and column assignments
 - 🔧 **Editor integration** - Real-time error highlighting in your favorite editor via LSP
-- 📝 **Clear diagnostics** - Helpful error messages that show exactly where DataFrames were defined
+- 📝 **Clear diagnostics** - Helpful error messages that list the available columns and suggest the one you meant
 - ⚡ **Zero runtime overhead** - Pure static analysis, no impact on your running code
 
 **frame-check** - Because DataFrame bugs shouldn't be a surprise! 🐼✨
@@ -96,9 +103,9 @@ If frame-check is wrong about a line, add a `# frame-check: ignore` comment to i
 
 ### Components
 
-- **frame-check-core**: The heart of the type checker that parses Python AST and tracks DataFrame schemas
+- **frame-check-core**: The `frame-check` package. The heart of the type checker that parses Python AST and tracks DataFrame schemas
 - **frame-check-lsp**: Language Server Protocol implementation for editor integration
-- **frame-check-extensions**: Editor-specific extensions (currently supports Zed)
+- **frame-check-extensions**: Editor-specific extensions (VS Code and Zed)
 
 ## Contribute
 
