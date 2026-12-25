@@ -86,7 +86,7 @@ example.py:12:10: Column 'customer_id' does not exist on DataFrame 'df'.
 - 🚀 **Catch errors early** - Find column access issues during development, not production
 - 🧠 **Smart tracking** - Understands DataFrame transformations like `groupby()`, `assign()`, and column assignments
 - 🔧 **Editor integration** - Real-time error highlighting in your favorite editor via LSP
-- 📝 **Clear diagnostics** - Helpful error messages that show exactly where DataFrames were defined
+- 📝 **Clear diagnostics** - Helpful error messages that list the available columns and suggest the one you meant
 - ⚡ **Zero runtime overhead** - Pure static analysis, no impact on your running code
 
 **frame-check** - Because DataFrame bugs shouldn't be a surprise! 🐼✨
@@ -95,16 +95,25 @@ example.py:12:10: Column 'customer_id' does not exist on DataFrame 'df'.
 
 ## How to install
 
-=== "git clone + uv (Manual dev install)"
+=== "uv"
+
+    ```sh
+    uv tool install frame-check
+    ```
+
+=== "pip"
+
+    ```sh
+    pip install frame-check
+    ```
+
+=== "From source"
 
     ```sh
     git clone https://github.com/frame-check/frame-check.git
     cd frame-check/frame-check-core
-    uv tool install . -e
+    uv tool install -e .
     ```
 
-<!--=== "uv"
-
-    ```sh
-    uv tool install frame-check
-    ```-->
+See [Command Line](usage.md) for how to use it, and
+[Editor Integrations](editor.md) for the language server.

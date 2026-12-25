@@ -15,7 +15,7 @@
 ```
 frame-check/
 ├── conftest.py                # Pytest configuration (at root for --support to work)
-├── frame-check-core/          # Core type checker package
+├── frame-check-core/          # Core type checker package, `frame-check` on PyPI
 │   ├── src/frame_check_core/
 │   │   ├── cli.py             # The `frame-check` command
 │   │   ├── checker.py         # Main AST visitor (entry point)
@@ -159,11 +159,9 @@ Location: `frame-check-core/src/frame_check_core/handlers/pandas.py`
 
 ```python
 @PD.register("read_excel")
-def pd_read_excel(
-    args: list[ast.expr], keywords: list[tuple[str, ast.expr]]
-) -> PDFuncResult:
-    # Return columns that this function creates
-    return PDFuncResult(columns={"col1", "col2"})
+def pd_read_excel(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
+    # The columns of the new frame (None if unknown), and an IllegalAccess
+    return {"col1", "col2"}, None
 ```
 
 ### 2. Adding a DataFrame Method Handler
@@ -173,10 +171,11 @@ Location: `frame-check-core/src/frame_check_core/handlers/dataframe.py`
 ```python
 @DF.register("drop")
 def df_drop(
-    columns: ColumnRef, args: list[ast.expr], keywords: list[tuple[str, ast.expr]]
+    columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
-    # Return columns to remove
-    return DFFuncResult(removed={"col1"})
+    # The columns of the frame itself afterwards, those of the returned frame
+    # (None if unknown, or not a frame), and an IllegalAccess
+    return columns, columns - {"col1"}, None
 ```
 
 ### 3. Adding an Extractor
@@ -263,6 +262,10 @@ Uses `uv_build` as the build backend with workspace structure:
 - Root `pyproject.toml` defines workspace members
 - `frame-check-core` and `frame-check-lsp` are workspace members
 - Dependencies between workspace packages use `{ workspace = true }`
+
+## Releases
+
+Both packages have the same version and are published by pushing a `v*` tag. See `docs/contributing/releasing.md`.
 
 ## Documentation
 
