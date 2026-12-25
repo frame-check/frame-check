@@ -1,0 +1,2679 @@
+More forms of the programs in core.txt, and patterns that work. See test_snippets.py.
+
+### class body leaks const [known failure]
+c = "a"
+class A:
+    c = "zzz"
+df = pd.DataFrame({"a": [1]})
+print(df[c])
+
+### helper mode flag [known failure]
+prices = pd.DataFrame({"price": [1]})
+qty = pd.DataFrame({"qty": [1]})
+def get(df, kind):
+    if kind == "price":
+        return df["price"]
+    return df["qty"]
+get(prices, "price")
+get(qty, "qty")
+
+### helper bool flag [known failure]
+def norm(df, drop=False):
+    if drop:
+        df = df.drop(columns=["tmp"])
+    return df
+x = norm(pd.DataFrame({"a": [1]}))
+y = norm(pd.DataFrame({"a": [1], "tmp": [2]}), drop=True)
+
+### helper guard in columns [known failure]
+def norm(df):
+    if "tmp" in df.columns:
+        df = df.drop(columns=["tmp"])
+        print(df)
+    return df
+x = norm(pd.DataFrame({"a": [1]}))
+
+### guard in df toplevel [known failure]
+df = pd.DataFrame({"a": [1]})
+if "b" in df:
+    print(df["b"])
+
+### guard not in columns
+df = pd.DataFrame({"a": [1]})
+if "b" not in df.columns:
+    df["b"] = 0
+print(df["b"])
+
+### guard loop continue
+df = pd.DataFrame({"a": [1]})
+for c in ["a", "b"]:
+    if c not in df.columns:
+        continue
+    print(df[c])
+
+### try except Exception [known failure]
+df = pd.DataFrame({"a": [1]})
+try:
+    x = df["b"]
+except Exception:
+    x = None
+
+### with as rebinding [known failure]
+class CM:
+    def __enter__(self): return pd.DataFrame({"b": [1]})
+    def __exit__(self, *a): return False
+df = pd.DataFrame({"a": [1]})
+with CM() as df:
+    print(df["b"])
+
+### def rebinding [known failure]
+df = pd.DataFrame({"a": [1]})
+def df():
+    return 1
+print(df.__name__, df())
+
+### annassign const [known failure]
+c = "zz"
+c: str = "a"
+df = pd.DataFrame({"a": [1]})
+print(df[c])
+
+### annassign miss [known failure]
+df: pd.DataFrame = pd.DataFrame({"a": [1]})
+df["b"]
+
+### annassign column [known failure]
+df = pd.DataFrame({"a": [1]})
+df["b"]: pd.Series = 1
+print(df["b"])
+
+### function global rebinding before frame [known failure]
+def load():
+    global df
+    df = pd.DataFrame({"b": [1]})
+df = pd.DataFrame({"a": [1]})
+load()
+print(df["b"])
+
+### unknown function mutates [known failure]
+import operator
+df = pd.DataFrame({"a": [1]})
+operator.setitem(df, "b", 1)
+print(df["b"])
+
+### frames in list loop mutates [known failure]
+df1 = pd.DataFrame({"a": [1]})
+df2 = pd.DataFrame({"a": [1]})
+for d in [df1, df2]:
+    d["year"] = 2020
+print(df1["year"])
+
+### frames in list var loop mutates [known failure]
+df1 = pd.DataFrame({"a": [1]})
+df2 = pd.DataFrame({"a": [1]})
+frames = [df1, df2]
+for d in frames:
+    d["year"] = 2020
+print(df1["year"])
+
+### frames in dict mutate [known failure]
+df1 = pd.DataFrame({"a": [1]})
+d = {"x": df1}
+d["x"]["b"] = 1
+print(df1["b"])
+
+### frames in attr mutate [known failure]
+class O: pass
+o = O()
+df1 = pd.DataFrame({"a": [1]})
+o.df = df1
+o.df["b"] = 1
+print(df1["b"])
+
+### frames enumerate [known failure]
+df1 = pd.DataFrame({"a": [1]})
+for i, d in enumerate([df1]):
+    d["b"] = i
+print(df1["b"])
+
+### frames zip [known failure]
+df1 = pd.DataFrame({"a": [1]})
+for n, d in zip(["x"], [df1]):
+    d["b"] = n
+print(df1["b"])
+
+### multi target cols [known failure]
+df = pd.DataFrame({"a": [1]})
+df["b"] = df["c"] = 0
+print(df["b"], df["c"])
+
+### multi target mixed [known failure]
+df = pd.DataFrame({"a": [1]})
+x = df["b"] = 0
+print(df["b"])
+
+### multi target loc mixed [known failure]
+df = pd.DataFrame({"a": [1]})
+df.loc[:, "b"] = df["c"] = 0
+print(df["b"], df["c"])
+
+### nested tuple targets [known failure]
+df = pd.DataFrame({"a": [1]})
+(df["b"], (df["c"], df["d"])) = 1, (2, 3)
+print(df["b"], df["c"], df["d"])
+
+### tuple with loc [known failure]
+df = pd.DataFrame({"a": [1]})
+df.loc[:, "b"], x = 1, 2
+print(df["b"])
+
+### insert in assignment to _
+df = pd.DataFrame({"a": [1]})
+_ = df.insert(0, "x", 0)
+print(df["x"])
+
+### insert in lambda [known failure]
+df = pd.DataFrame({"a": [1]})
+f = lambda: df.insert(0, "x", 0)
+f()
+print(df["x"])
+
+### insert boolop [known failure]
+df = pd.DataFrame({"a": [1]})
+True and df.insert(0, "x", 0)
+print(df["x"])
+
+### setitem dunder [known failure]
+df = pd.DataFrame({"a": [1]})
+df.__setitem__("b", 1)
+print(df["b"])
+
+### setattr columns [known failure]
+df = pd.DataFrame({"a": [1]})
+setattr(df, "columns", ["b"])
+print(df["b"])
+
+### swifter accessor
+@pd.api.extensions.register_dataframe_accessor("geo")
+class G:
+    def __init__(self, o): self.o = o
+    def area(self): return 1
+df = pd.DataFrame({"a": [1]})
+df.geo.area()
+
+### multiindex tuple dict partial
+df = pd.DataFrame({("a", "x"): [1], ("a", "y"): [2]})
+print(df["a"])
+
+### multiindex partial 2
+df = pd.DataFrame({("a", "x"): [1], ("a", "y"): [2]})
+print(df["a"]["x"], df[("a", "x")], df["a", "x"])
+
+### multiindex columns list tuples
+df = pd.DataFrame([[1, 2]], columns=[("a", "x"), ("a", "y")])
+print(df[("a", "x")])
+
+### loop passes chain [known failure]
+df = pd.DataFrame({"a": [1]})
+for i in range(6):
+    if i == 5: df["f"] = df["e"]
+    if i == 4: df["e"] = df["d"]
+    if i == 3: df["d"] = df["c"]
+    if i == 2: df["c"] = df["b"]
+    if i == 1: df["b"] = df["a"]
+print(df["f"])
+
+### pd shadow param [known failure]
+class Fake:
+    def DataFrame(self, x): return {"z": 1}
+def f(pd):
+    df = pd.DataFrame({"a": [1]})
+    return df["z"]
+f(Fake())
+
+### pd rebinding [known failure]
+class Fake:
+    def DataFrame(self, x): return {"z": 1}
+_old = pd
+pd = Fake()
+df = pd.DataFrame({"a": [1]})
+df["z"]
+pd = _old
+
+### dict unpack constructor var [known failure]
+base = {"x": [1]}
+data = {**base, "a": [1]}
+df = pd.DataFrame(data)
+print(df["x"])
+
+### dict unpack in assign [known failure]
+m = {"x": 1}
+df = pd.DataFrame({"a": [1]}).assign(**{**m, "y": 2})
+print(df["x"])
+
+### dict unpack in rename [known failure]
+m = {"a": "z"}
+df = pd.DataFrame({"a": [1], "b": [2]}).rename(columns={**m, "b": "y"})
+print(df["z"])
+
+### dict unpack records [known failure]
+base = {"x": 1}
+df = pd.DataFrame([{**base, "a": 1}])
+print(df["x"])
+
+### dict unpack agg [known failure]
+m = {"a": "sum"}
+df = pd.DataFrame({"k": [1], "a": [1], "b": [2]})
+r = df.groupby("k").agg({**m, "b": "sum"})
+print(r["a"])
+
+### dict pipe operator
+base = {"x": [1]}
+df = pd.DataFrame(base | {"a": [1]})
+print(df["x"])
+
+### key derived from frame columns listcomp [known failure]
+df = pd.DataFrame({"a": [1.0]})
+df[[c + "_log" for c in df.columns]] = np.log(df)
+print(df["a_log"])
+
+### key derived from frame columns [known failure]
+df = pd.DataFrame({"a": [1.0]})
+df[df.columns[0] + "_x"] = 1
+print(df["a_x"])
+
+### key derived from frame columns in fstring [known failure]
+df = pd.DataFrame({"a": [1.0]})
+df[f"{df.columns[0]}_x"] = 1
+print(df["a_x"])
+
+### key derived loc [known failure]
+df = pd.DataFrame({"a": [1.0]})
+df.loc[:, df.columns[0] + "_x"] = 1
+print(df["a_x"])
+
+### key derived from other frame name [known failure]
+df = pd.DataFrame({"a": [1.0]})
+df[df["a"].name + "_x"] = 1
+print(df["a_x"])
+
+### dict mutated by alias [known failure]
+data = {"a": [1]}
+d2 = data
+d2["b"] = [1]
+df = pd.DataFrame(data)
+print(df["b"])
+
+### dict mutated by closure [known failure]
+data = {"a": [1]}
+def add(): data["b"] = [2]
+add()
+df = pd.DataFrame(data)
+print(df["b"])
+
+### records mutated by element alias [known failure]
+rows = [{"a": 1}]
+r = rows[0]
+r["b"] = 1
+df = pd.DataFrame(rows)
+print(df["b"])
+
+### records dict alias [known failure]
+r = {"a": 1}
+rows = [r]
+r["b"] = 1
+df = pd.DataFrame(rows)
+print(df["b"])
+
+### records element mutated by function [known failure]
+def fill(rows):
+    for r in rows: r["b"] = 1
+rows = [{"a": 1}]
+fill(rows)
+df = pd.DataFrame(rows)
+print(df["b"])
+
+### dict setdefault loop
+data = {"a": [1]}
+for k in ["b", "c"]:
+    data.setdefault(k, []).append(1)
+df = pd.DataFrame(data)
+print(df["b"])
+
+### loop zero iterations rename
+df = pd.DataFrame({"a": [1]})
+todo = []
+for x in todo:
+    df = df.rename(columns={"a": "b"})
+print(df["a"])
+
+### loop zero iterations drop [known failure]
+df = pd.DataFrame({"a": [1], "tmp": [1]})
+n = 0
+while n > 0:
+    df = df.drop(columns="tmp")
+    n -= 1
+print(df["tmp"])
+
+### loop zero iter const [known failure]
+c = "a"
+for x in range(0):
+    c = "zz"
+df = pd.DataFrame({"a": [1]})
+print(df[c])
+
+### loop continue state [known failure]
+df = pd.DataFrame({"a": [1]})
+for i in range(3):
+    if i == 1:
+        print(df["b"])
+        continue
+    df["b"] = 1
+    if i == 0:
+        continue
+    df = df.drop(columns="b")
+
+### loop break first statement [known failure]
+df = pd.DataFrame({"a": [1]})
+for i in range(3):
+    if i == 0:
+        break
+    df = pd.DataFrame({"z": [1]})
+print(df["a"])
+
+### loop break else [known failure]
+df = pd.DataFrame({"a": [1]})
+for i in range(3):
+    if i == 1:
+        break
+else:
+    df = pd.DataFrame({"z": [1]})
+print(df["a"])
+
+### while else [known failure]
+df = pd.DataFrame({"a": [1]})
+while True:
+    break
+else:
+    df = df.drop(columns="a")
+print(df["a"])
+
+### try interrupted
+df = pd.DataFrame({"a": [1]})
+try:
+    int("x")
+    df = pd.DataFrame({"b": [1]})
+except ValueError:
+    pass
+print(df["a"])
+
+### try else finally
+df = pd.DataFrame({"a": [1]})
+try:
+    df["b"] = 1
+except ValueError:
+    df = None
+else:
+    df["c"] = 1
+finally:
+    print(df["a"])
+print(df["c"])
+
+### merge uncertain overlap [known failure]
+flag = False
+df = pd.DataFrame({"k": [1]})
+other = pd.DataFrame({"k": [1], "v": [2]})
+if flag:
+    df["v"] = 0
+m = df.merge(other, on="k")
+print(m["v"])
+
+### merge uncertain default key
+flag = False
+df = pd.DataFrame({"k": [1], "z": [1]})
+other = pd.DataFrame({"k": [1], "v": [2]})
+if flag:
+    df["v"] = 2
+m = df.merge(other)
+print(m["v"])
+
+### join uncertain overlap
+flag = False
+df = pd.DataFrame({"a": [1]})
+other = pd.DataFrame({"v": [2]})
+if flag:
+    df["v"] = 0
+m = df.join(other, rsuffix="_r")
+print(m["v"])
+
+### join uncertain overlap lsuffix [known failure]
+flag = False
+df = pd.DataFrame({"a": [1]})
+other = pd.DataFrame({"v": [2]})
+if flag:
+    df["v"] = 0
+m = df.join(other, lsuffix="_l", rsuffix="_r")
+print(m["v"])
+
+### reset_index uncertain index name
+flag = False
+df = pd.DataFrame({"a": [1]})
+if flag:
+    df["index"] = 0
+m = df.reset_index()
+print(m["index"])
+
+### reset_index twice
+df = pd.DataFrame({"a": [1]}).reset_index().reset_index()
+print(df["level_0"], df["index"])
+
+### merge after corr superset [known failure]
+df = pd.DataFrame({"s": ["x", "y"], "n": [1, 2]})
+d = df.describe()
+o = pd.DataFrame({"s": [1], "n": [2]}, index=["mean"])
+m = d.join(o, rsuffix="_o", lsuffix="_d")
+print(m["s"])
+
+### merge left_on right_on swapped [known failure]
+a = pd.DataFrame({"a": [1], "b": [1]})
+b = pd.DataFrame({"a": [1], "b": [1]})
+m = a.merge(b, left_on=["a", "b"], right_on=["b", "a"])
+print(sorted(m.columns), m["a_x"])
+
+### merge left_on right_on
+a = pd.DataFrame({"a": [1], "v": [1]})
+b = pd.DataFrame({"b": [1], "v": [1]})
+m = a.merge(b, left_on="a", right_on="b")
+print(m["a"], m["b"], m["v_x"], m["v_y"])
+
+### merge left_on overlapping other
+a = pd.DataFrame({"a": [1], "b": [1]})
+b = pd.DataFrame({"b": [1], "a": [1]})
+m = a.merge(b, left_on="a", right_on="b")
+print(sorted(m.columns), m["a_x"], m["b_y"])
+
+### gb quantile list reset [known failure]
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k").quantile([0.1, 0.9]).reset_index()
+print(r["level_1"])
+
+### gb quantile list series reset [known failure]
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k")["a"].quantile([0.1, 0.9]).reset_index()
+print(r["level_1"])
+
+### gb quantile list as_index False [known failure]
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k", as_index=False).quantile([0.1, 0.9])
+print(r.columns, r["k"])
+
+### gb idxmax etc
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+print(df.loc[df.groupby("k")["a"].idxmax()]["a"])
+
+### gb nlargest reset
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+print(df.groupby("k")["a"].nlargest(1).reset_index()["level_1"])
+
+### gb multi agg flatten
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k").agg({"a": ["mean", "sum"]})
+r.columns = ["_".join(c) for c in r.columns]
+print(r["a_mean"])
+
+### gb multi agg droplevel
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k").agg({"a": ["mean", "sum"]})
+r.columns = r.columns.droplevel(0)
+print(r.reset_index()["mean"], r["sum"])
+
+### gb series agg list
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k")["a"].agg(["mean", "sum"]).reset_index()
+print(r["mean"], r["k"])
+
+### gb apply
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+r = df.groupby("k").apply(lambda g: pd.Series({"z": g["a"].sum()})).reset_index()
+print(r["z"])
+
+### gb transform assign
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+df["m"] = df.groupby("k")["a"].transform("mean")
+print(df["m"])
+
+### gb size reset
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+print(df.groupby("k").size().reset_index(name="n")["n"], df.groupby("k").size().reset_index()[0])
+
+### gb iteration
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+for k, g in df.groupby("k"):
+    g["q"] = 1
+    print(g["q"], g["k"])
+
+### gb dict iteration rebinding
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+for _, df in df.groupby("k"):
+    df["q"] = 1
+print(df["q"])
+
+### value_counts
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+print(df["k"].value_counts().reset_index()["count"], df["k"].value_counts().rename_axis("v").reset_index(name="n")["v"])
+
+### crosstab
+df = pd.DataFrame({"k": [1, 1], "a": [1, 2]})
+print(pd.crosstab(df["k"], df["a"])[1])
+
+### pivot
+df = pd.DataFrame({"k": [1, 1], "a": ["x", "y"], "v": [1, 2]})
+print(df.pivot(index="k", columns="a", values="v")["x"], df.pivot_table(index="k", columns="a", values="v").reset_index()["x"])
+
+### inplace returns self
+df = pd.DataFrame({"a": [1.0]})
+r = df.fillna(0, inplace=True)
+print(type(r))
+
+### inplace returns chain
+df = pd.DataFrame({"a": [1.0], "b": [2]})
+r = df.drop(columns="b", inplace=True)
+print(type(r))
+
+### inplace variable
+ip = True
+df = pd.DataFrame({"a": [1.0]})
+df.rename(columns={"a": "z"}, inplace=ip)
+print(df["z"])
+
+### inplace unknown variable [known failure]
+ip = bool(1)
+df = pd.DataFrame({"a": [1.0]})
+df.rename(columns={"a": "z"}, inplace=ip)
+print(df["z"])
+
+### kwargs inplace [known failure]
+opts = dict(inplace=True)
+df = pd.DataFrame({"a": [1.0]})
+df.rename(columns={"a": "z"}, **opts)
+print(df["z"])
+
+### kwargs inplace literal
+opts = {"inplace": True}
+df = pd.DataFrame({"a": [1.0]})
+df.rename(columns={"a": "z"}, **opts)
+print(df["z"])
+
+### reindex kwargs
+df = pd.DataFrame({"a": [1.0]})
+df = df.reindex(["a", "z"], axis=1)
+print(df["z"])
+
+### inplace set_index unknown var [known failure]
+ip = bool(1)
+df = pd.DataFrame({"a": [1.0], "b": [1]})
+df.reset_index(inplace=ip)
+print(df["index"])
+
+### update dict of col
+df = pd.DataFrame({"a": [1.0]})
+df.update({"b": 1}) if False else None
+print(df["a"])
+
+### pop missing default
+df = pd.DataFrame({"a": [1.0]})
+df = df.T.T
+print(df["a"])
+
+### squeeze
+df = pd.DataFrame({"a": [1.0, 2]})
+s = df.squeeze()
+print(s[0])
+
+### swap names
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"b": [1]})
+a, b = b, a
+print(a["b"], b["a"])
+
+### starred frames
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"b": [1]})
+a, *rest = [b, a]
+print(a["b"])
+
+### starred unpack swap
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"b": [1]})
+frames = (b, a)
+a, b = frames
+print(a["b"])
+
+### ifexp alias [known failure]
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"b": [1]})
+c = a if len(a) else b
+c["z"] = 1
+print(a["z"])
+
+### boolop alias [known failure]
+a = pd.DataFrame({"a": [1]})
+c = None or a
+c["z"] = 1
+print(a["z"])
+
+### named expr alias [known failure]
+a = pd.DataFrame({"a": [1]})
+(c := a)["z"] = 1
+print(a["z"])
+
+### identity fn alias
+def ident(x): return x
+a = pd.DataFrame({"a": [1]})
+c = ident(a)
+c["z"] = 1
+print(a["z"])
+
+### lambda alias [known failure]
+ident = lambda x: x
+a = pd.DataFrame({"a": [1]})
+c = ident(a)
+c["z"] = 1
+print(a["z"])
+
+### list index alias [known failure]
+a = pd.DataFrame({"a": [1]})
+c = [a][0]
+c["z"] = 1
+print(a["z"])
+
+### list store later mutate [known failure]
+frames = []
+a = pd.DataFrame({"a": [1]})
+frames.append(a)
+frames[0]["z"] = 1
+print(a["z"])
+
+### pipe setter lambda
+a = pd.DataFrame({"a": [1]})
+a.pipe(lambda d: d.insert(0, "z", 1))
+print(a["z"])
+
+### pipe fn mutates [known failure]
+def addz(d):
+    d["z"] = 1
+    return d
+a = pd.DataFrame({"a": [1]})
+a.pipe(addz)
+print(a["z"])
+
+### map mutates [known failure]
+a = pd.DataFrame({"a": [1]})
+def addz(d):
+    d["z"] = 1
+list(map(addz, [a]))
+print(a["z"])
+
+### decorated helper mutates [known failure]
+import functools
+def deco(f):
+    @functools.wraps(f)
+    def w(*a, **k): return f(*a, **k)
+    return w
+@deco
+def addz(d):
+    d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+addz(a)
+print(a["z"])
+
+### method mutates [known failure]
+class P:
+    def addz(self, d):
+        d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+P().addz(a)
+print(a["z"])
+
+### constructor mutates [known failure]
+class P:
+    def __init__(self, d):
+        d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+P(a)
+print(a["z"])
+
+### try finally helper mutates [known failure]
+def addz(d):
+    try:
+        d["z"] = 1
+    finally:
+        pass
+a = pd.DataFrame({"a": [1]})
+addz(a)
+print(a["z"])
+
+### nested helper mutates [known failure]
+def main():
+    def addz(d):
+        d["z"] = 1
+    a = pd.DataFrame({"a": [1]})
+    addz(a)
+    print(a["z"])
+main()
+
+### helper varargs mutates [known failure]
+def addz(*ds):
+    for d in ds: d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"a": [1]})
+addz(a, b)
+print(a["z"])
+
+### helper list arg mutates [known failure]
+def addz(ds):
+    for d in ds: d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+b = pd.DataFrame({"a": [1]})
+addz([a, b])
+print(a["z"])
+
+### helper kwargs mutates [known failure]
+def addz(**kw):
+    kw["d"]["z"] = 1
+a = pd.DataFrame({"a": [1]})
+addz(d=a)
+print(a["z"])
+
+### helper unpack args mutates [known failure]
+def addz(d, v):
+    d["z"] = v
+a = pd.DataFrame({"a": [1]})
+args = (a, 1)
+addz(*args)
+print(a["z"])
+
+### async helper mutates [known failure]
+import asyncio
+async def addz(d):
+    d["z"] = 1
+async def main():
+    a = pd.DataFrame({"a": [1]})
+    await addz(a)
+    print(a["z"])
+asyncio.run(main())
+
+### generator helper mutates [known failure]
+def addz(d):
+    d["z"] = 1
+    yield d
+a = pd.DataFrame({"a": [1]})
+for _ in addz(a): pass
+print(a["z"])
+
+### helper redefined twice mutates [known failure]
+def addz(d): pass
+def addz(d): d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+addz(a)
+print(a["z"])
+
+### conditional def mutates [known failure]
+if True:
+    def addz(d): d["z"] = 1
+a = pd.DataFrame({"a": [1]})
+addz(a)
+print(a["z"])
+
+### unknown lib function mutates [known failure]
+from operator import setitem
+a = pd.DataFrame({"a": [1]})
+def main():
+    b = pd.DataFrame({"a": [1]})
+    setitem(b, "z", 1)
+    return b["z"]
+main()
+
+### pipe removal del [known failure]
+def delb(d):
+    del d["b"]
+    return d
+a = pd.DataFrame({"a": [1], "b": [2]})
+c = a.pipe(delb)
+print(a["b"], c["a"])
+
+### pipe result alias add [known failure]
+def ident(d): return d
+a = pd.DataFrame({"a": [1], "b": [2]})
+c = a.pipe(ident)
+del c["b"]
+print(a["b"])
+
+### pipe result rename inplace [known failure]
+def ident(d): return d
+a = pd.DataFrame({"a": [1], "b": [2]})
+c = a.pipe(ident)
+c.columns = ["x", "y"]
+print(a["b"])
+
+### read_csv chunksize
+r = pd.read_csv("abc.csv", usecols=["a", "b"], chunksize=1)
+for ch in r:
+    ch["z"] = 1
+    print(ch["z"])
+
+### read_csv usecols index_col
+df = pd.read_csv("abc.csv", usecols=["a", "b"], index_col="a")
+print(df["b"], df.reset_index()["a"])
+
+### read_csv usecols callable
+df = pd.read_csv("abc.csv", usecols=lambda c: c != "a")
+print(df["b"])
+
+### read_csv usecols header names
+df = pd.read_csv("abc.csv", names=["x", "y", "z"], header=0, usecols=["x"])
+print(df["x"])
+
+### read_csv usecols set
+df = pd.read_csv("abc.csv", usecols={"a", "b"})
+print(df["b"])
+
+### read_csv usecols rename
+df = pd.read_csv("abc.csv", usecols=["a", "b"]).rename(columns=str.upper)
+print(df["A"])
+
+### read_csv usecols list concat
+base = ["a"]
+df = pd.read_csv("abc.csv", usecols=base + ["b"])
+print(df["b"])
+
+### read_csv usecols list mutated later
+cols = ["a"]
+cols.append("b")
+df = pd.read_csv("abc.csv", usecols=cols)
+print(df["b"])
+
+### read_csv usecols starred
+base = ["a"]
+df = pd.read_csv("abc.csv", usecols=[*base, "b"])
+print(df["a"])
+
+### read_csv usecols names prefix [known failure]
+df = pd.read_csv("abc.csv", names=["x"])
+print(df["x"])
+
+### read_csv mangle dup
+import io
+df = pd.read_csv(io.StringIO("a,a,b\n1,2,3"), usecols=["a", "a.1"])
+print(df["a.1"])
+
+### read_csv header multi
+import io
+df = pd.read_csv(io.StringIO("a,a,b\nx,y,z\n1,2,3"), header=[0, 1])
+print(df["a"]["x"])
+
+### read_csv names index_col False
+df = pd.read_csv("abc.csv", names=["x", "y", "z"], index_col=False)
+print(df["x"])
+
+### read_csv names prefix positional
+df = pd.read_csv("abc.csv", names=list("xyz"))
+print(df["x"])
+
+### read_csv dict dtype
+df = pd.read_csv("abc.csv", usecols=["a"], dtype={"a": str})
+df["b"] = df.a.str.len()
+print(df.b)
+
+### multiindex constructor
+cols = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+df = pd.DataFrame([[1, 2]], columns=cols)
+print(df["a"]["x"])
+
+### multiindex assign tuple key [known failure]
+df = pd.DataFrame({"a": [1]})
+df[("b", "c")] = 1
+print(df[("b", "c")])
+
+### multiindex assign tuple key implicit [known failure]
+df = pd.DataFrame({"a": [1]})
+df["b", "c"] = 1
+print(df["b", "c"])
+
+### columns assign tuples
+df = pd.DataFrame([[1, 2]], columns=["p", "q"])
+df.columns = [("a", "x"), ("a", "y")]
+print(df[("a", "x")])
+
+### columns assign multiindex product
+df = pd.DataFrame([[1, 2]], columns=["p", "q"])
+df.columns = pd.MultiIndex.from_product([["a"], ["x", "y"]])
+print(df["a"]["x"])
+
+### concat keys axis1
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], axis=1, keys=["l", "r"])
+print(c["l"]["a"])
+
+### concat keys axis1 kwarg columns
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], axis="columns", keys=["l", "r"])
+print(c["l"]["a"])
+
+### concat ignore index
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], axis=1, ignore_index=True)
+print(c[0])
+
+### concat ignore index var [known failure]
+ign = bool(1)
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], axis=1, ignore_index=ign)
+print(c[0])
+
+### concat axis var
+ax = int("1")
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], axis=ax, ignore_index=True)
+print(c[0])
+
+### concat axis positional
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], join="inner", axis=1)
+print(c["a"], c["b"])
+
+### concat join var
+j = str("outer")
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"b": [1]})
+c = pd.concat([a, b], join=j)
+print(c["a"], c["b"])
+
+### concat list of series frames comprehension
+fs = [pd.DataFrame({"a": [i]}) for i in range(2)]
+c = pd.concat(fs)
+print(c["a"])
+
+### concat reset index
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"a": [1]})
+c = pd.concat([a, b], keys=["x", "y"]).reset_index()
+print(c["level_0"], c["level_1"])
+
+### concat names
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"a": [1]})
+c = pd.concat([a, b], keys=["x", "y"], names=["src", "row"]).reset_index()
+print(c["src"], c["row"])
+
+### concat dict
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"a": [1]})
+c = pd.concat({"x": a, "y": b}).reset_index()
+print(c["level_0"])
+
+### DataFrame list-of-frames weird
+s = pd.Series([1, 2], name="q")
+df = pd.DataFrame(s)
+print(df["q"])
+
+### DataFrame series list
+s = pd.Series({"a": 1, "b": 2})
+df = pd.DataFrame([s, s])
+print(df["a"])
+
+### DataFrame series to_frame
+s = pd.Series([1], name="q")
+df = s.to_frame()
+print(df["q"])
+
+### DataFrame from dict orient index
+df = pd.DataFrame.from_dict({"r": [1, 2]}, orient="index", columns=["a", "b"])
+print(df["a"])
+
+### DataFrame columns empty list
+df = pd.DataFrame(columns=[])
+df["a"] = [1]
+print(df["a"])
+
+### DataFrame columns range
+df = pd.DataFrame(np.zeros((2, 2)), columns=range(2))
+print(df[0])
+
+### DataFrame index only
+df = pd.DataFrame(index=[1, 2])
+df["a"] = 1
+print(df.a)
+
+### DataFrame columns list str
+df = pd.DataFrame([[1, 2]], columns=list("ab"))
+print(df["a"])
+
+### DataFrame columns starred
+c = ["a"]
+df = pd.DataFrame([[1, 2]], columns=[*c, "b"])
+print(df["a"])
+
+### DataFrame namedtuples
+from collections import namedtuple
+P = namedtuple("P", "x y")
+df = pd.DataFrame([P(1, 2)])
+print(df["x"])
+
+### DataFrame dataclass
+from dataclasses import dataclass
+@dataclass
+class P:
+    x: int
+df = pd.DataFrame([P(1)])
+print(df["x"])
+
+### DataFrame dict comp
+df = pd.DataFrame({k: [1] for k in "ab"})
+print(df["a"])
+
+### DataFrame dict call
+df = pd.DataFrame(dict(a=[1]))
+print(df["a"])
+
+### DataFrame const key
+A = "a"
+df = pd.DataFrame({A: [1]})
+print(df["a"], df[A])
+
+### query index
+df = pd.DataFrame({"a": [1]})
+print(df.query("index >= 0"), df.query("ilevel_0 >= 0"), df.query("a in [1]"), df.query("sin(a) > 0") if False else 0)
+
+### query str method
+df = pd.DataFrame({"a": ["x"]})
+print(df.query("a.str.contains('x')", engine="python"))
+
+### query at var
+lim = 1
+df = pd.DataFrame({"a": [1]})
+print(df.query("a >= @lim and a == @df.a"))
+
+### query True None
+df = pd.DataFrame({"a": [1]})
+print(df.query("a == True"), df.query("a != None"))
+
+### query backtick
+df = pd.DataFrame({"a b": [1]})
+print(df.query("`a b` == 1"))
+
+### query functions
+df = pd.DataFrame({"a": [1.0]})
+print(df.eval("sin(a)", engine="python") if True else 0)
+
+### query func abs
+df = pd.DataFrame({"a": [1.0]})
+print(df.query("abs(a) > 0", engine="python") if False else df.query("a.abs() > 0", engine="python"))
+
+### query chained compare fstring
+x = 5
+df = pd.DataFrame({"a": [1.0]})
+print(df.query(f"0 < a < {x}"))
+
+### eval assign
+df = pd.DataFrame({"a": [1.0]})
+df = df.eval("b = a * 2\nc = b + a")
+print(df["c"])
+
+### eval inplace
+df = pd.DataFrame({"a": [1.0]})
+df.eval("b = a * 2", inplace=True)
+print(df["b"])
+
+### pd.eval target [known failure]
+df = pd.DataFrame({"a": [1.0]})
+pd.eval("b = df.a * 2", target=df, inplace=True)
+print(df["b"])
+
+### query index name
+df = pd.DataFrame({"a": [1.0]}, index=pd.Index([1], name="id"))
+print(df.query("id == 1"))
+
+### query index renamed later
+df = pd.DataFrame({"a": [1.0]})
+df.index.name = "id"
+print(df.query("id == 1"), df.sort_values("id"), df.groupby("id").sum())
+
+### query index names via setattr [known failure]
+df = pd.DataFrame({"a": [1.0]})
+idx = df.index
+idx.name = "id"
+print(df.query("id == 1") if df.index.name == "id" else 0)
+
+### attribute unknown accessor lib
+pd.DataFrame.foo = property(lambda s: 3)
+df = pd.DataFrame({"a": [1.0]})
+print(df.foo)
+
+### attribute set
+df = pd.DataFrame({"a": [1.0]})
+df.meta = {"x": 1}
+print(df.meta)
+
+### attribute private
+df = pd.DataFrame({"a": [1.0]})
+print(df._mgr, df.__class__, df._metadata)
+
+### attribute hasattr
+df = pd.DataFrame({"a": [1.0]})
+if hasattr(df, "zz"): print(df.zz)
+
+### hidden setattr var [known failure]
+df = pd.DataFrame({"a": [1.0]})
+n = "zz"
+setattr(df, n, 1)
+print(df.zz)
+
+### subclass
+class My(pd.DataFrame):
+    @property
+    def total(self): return 1
+df = pd.DataFrame({"a": [1]})
+df = My(df)
+print(df.total)
+
+### __class__ assignment [known failure]
+class My(pd.DataFrame):
+    @property
+    def total(self): return 1
+df = pd.DataFrame({"a": [1]})
+df.__class__ = My
+print(df.total)
+
+### match binding
+df = pd.DataFrame({"a": [1]})
+match {"df": pd.DataFrame({"b": [1]})}:
+    case {"df": df}:
+        print(df["b"])
+
+### match mapping rest
+df = pd.DataFrame({"a": [1]})
+match [pd.DataFrame({"b": [1]})]:
+    case [df]:
+        print(df["b"])
+print(df["b"])
+
+### except star
+df = pd.DataFrame({"a": [1]})
+try:
+    df["b"] = 1
+    raise ValueError
+except* ValueError:
+    print(df["b"])
+
+### except name
+df = pd.DataFrame({"a": [1]})
+try:
+    raise KeyError("x")
+except KeyError as df:
+    print(df.args)
+
+### import rebinding [known failure]
+df = pd.DataFrame({"a": [1]})
+import os.path as df
+print(df.sep)
+
+### del then rebind
+df = pd.DataFrame({"a": [1]})
+del df
+def mk(): return {"q": 1}
+df = mk()
+print(df["q"])
+
+### del rebind in branch [known failure]
+df = pd.DataFrame({"a": [1]})
+del df
+from os import environ as df
+print(df.get("x"))
+
+### nonlocal
+def outer():
+    df = pd.DataFrame({"a": [1]})
+    def inner():
+        nonlocal df
+        df = pd.DataFrame({"b": [1]})
+    inner()
+    return df["b"]
+outer()
+
+### nonlocal mutate
+def outer():
+    df = pd.DataFrame({"a": [1]})
+    def inner():
+        df["b"] = 1
+    inner()
+    return df["b"]
+outer()
+
+### nested func mutate in-place deletion
+def outer():
+    df = pd.DataFrame({"a": [1], "b": [1]})
+    def inner():
+        df.columns = ["x", "y"]
+    inner()
+    return df["x"]
+outer()
+
+### global in function
+df = pd.DataFrame({"a": [1]})
+def f():
+    global df
+    df = df.rename(columns={"a": "b"})
+f()
+print(df["b"])
+
+### global in function via loop
+df = pd.DataFrame({"a": [1]})
+def f():
+    global df
+    for i in range(1):
+        df["c"] = 1
+f()
+print(df["c"])
+
+### exec [known failure]
+df = pd.DataFrame({"a": [1]})
+exec("df['z'] = 1")
+print(df["z"])
+
+### globals [known failure]
+df = pd.DataFrame({"a": [1]})
+globals()["df"] = pd.DataFrame({"z": [1]})
+print(df["z"])
+
+### class attribute frames
+class A:
+    df = pd.DataFrame({"a": [1]})
+    df["b"] = 1
+    x = df["b"]
+print(A.df["b"])
+
+### class method sees module df
+df = pd.DataFrame({"a": [1]})
+class A:
+    def f(self):
+        return df["b"]
+df["b"] = 1
+A().f()
+
+### class body adds module df
+class A:
+    df = pd.DataFrame({"a": [1]})
+    def f(self):
+        return df["b"]
+df = pd.DataFrame({"b": [1]})
+A().f()
+
+### comprehension scope
+dfs = [pd.DataFrame({"b": [1]})]
+df = pd.DataFrame({"a": [1]})
+print([df["b"] for df in dfs], df["a"])
+
+### nested comprehension scope
+dfs = [[pd.DataFrame({"b": [1]})]]
+df = pd.DataFrame({"a": [1]})
+print([df["b"] for row in dfs for df in row], df["a"])
+
+### lambda default param
+df = pd.DataFrame({"a": [1]})
+f = lambda df=pd.DataFrame({"b": [1]}): df["b"]
+f()
+
+### generator deferred [known failure]
+df = pd.DataFrame({"a": [1]})
+g = (df["b"] for _ in [1])
+df["b"] = 1
+list(g)
+
+### default arg evaluated early
+df = pd.DataFrame({"a": [1]})
+def f(x=df["a"]): return x
+f()
+
+### decorator args
+df = pd.DataFrame({"a": [1]})
+print(df.apply(lambda r: r["a"], axis=1), df.apply(lambda r: r.a, axis=1))
+
+### row iter
+df = pd.DataFrame({"a": [1]})
+for i, r in df.iterrows(): print(r["a"])
+for r in df.itertuples(): print(r.a, r.Index)
+
+### loc row then col
+df = pd.DataFrame({"a": [1]}, index=["r"])
+print(df.loc["r"]["a"], df.loc["r", "a"], df.loc["r"].a, df.T["r"])
+
+### multiindex row loc
+df = pd.DataFrame({"a": [1]}, index=pd.MultiIndex.from_tuples([("x", "y")]))
+print(df.loc["x", "y"], df.loc[("x", "y"), "a"])
+
+### sum axis [known failure]
+df = pd.DataFrame({"a": [1], "b": [2]})
+s = df.sum()
+print(s["a"], s.a)
+df = df.sum()
+print(df["a"])
+
+### sum keepdims reset
+df = pd.DataFrame({"a": [1], "b": [2]})
+df = df.sum().reset_index()
+print(df["index"], df[0])
+
+### mean assigned back [known failure]
+df = pd.DataFrame({"a": [1], "b": [2]})
+df = df.mean()
+df["c"] = 1
+print(df["c"])
+
+### stack reset
+df = pd.DataFrame({"a": [1], "b": [2]})
+print(df.stack().reset_index()["level_1"])
+
+### melt then
+df = pd.DataFrame({"a": [1], "b": [2]})
+m = df.melt(id_vars="a", var_name="v", value_name="n")
+print(m["v"], m["n"], m["a"])
+
+### wide_to_long
+df = pd.DataFrame({"a1": [1], "a2": [2], "id": [0]})
+print(pd.wide_to_long(df, "a", i="id", j="n").reset_index()["n"])
+
+### get_dummies
+df = pd.DataFrame({"a": ["x"], "b": [2]})
+df = pd.get_dummies(df, columns=["a"])
+print(df["a_x"])
+
+### explode etc
+df = pd.DataFrame({"a": [[1, 2]], "b": [2]})
+print(df.explode("a")["b"])
+
+### insert negative
+df = pd.DataFrame({"a": [1]})
+df.insert(loc=0, column="z", value=1)
+print(df["z"])
+
+### set_axis
+df = pd.DataFrame({"a": [1]}).set_axis(["q"], axis=1)
+print(df["q"])
+
+### add_prefix nonstring
+df = pd.DataFrame([[1, 2]]).add_prefix("c")
+print(df["c0"])
+
+### merge_asof
+a = pd.DataFrame({"t": [1], "v": [1]}); b = pd.DataFrame({"t": [1], "v": [1]})
+print(pd.merge_asof(a, b, on="t")["v_x"])
+
+### merge indicator suffix none
+a = pd.DataFrame({"k": [1], "v": [1]}); b = pd.DataFrame({"k": [1], "v": [1]})
+m = a.merge(b, on="k", suffixes=(None, "_r"), indicator=True)
+print(m["v"], m["v_r"], m["_merge"])
+
+### merge suffix list
+a = pd.DataFrame({"k": [1], "v": [1]}); b = pd.DataFrame({"k": [1], "v": [1]})
+m = a.merge(b, on="k", suffixes=["", "_r"])
+print(m["v"], m["v_r"])
+
+### merge anti
+a = pd.DataFrame({"k": [1], "v": [1]}); b = pd.DataFrame({"k": [2], "v": [1]})
+m = a.merge(b, on="k", how="left_anti")
+print(sorted(m.columns), m["v_x"])
+
+### merge index names
+a = pd.DataFrame({"k": [1], "v": [1]}).set_index("k"); b = pd.DataFrame({"k": [1], "w": [1]})
+m = a.merge(b, on="k")
+print(m["k"], m["w"])
+
+### merge left_on index level
+a = pd.DataFrame({"k": [1], "v": [1]}).set_index("k"); b = pd.DataFrame({"j": [1], "w": [1]})
+m = a.merge(b, left_on="k", right_on="j")
+print(m["v"], m["w"])
+
+### merge left_index right_on
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"j": [0], "w": [1]})
+m = a.merge(b, left_index=True, right_on="j")
+print(m["j"], m["w"])
+
+### merge pair both index
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"v": [0], "w": [1]})
+m = a.merge(b, left_index=True, right_index=True)
+print(m["v_x"])
+
+### merge array key
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"j": [1], "w": [1]})
+m = a.merge(b, left_on=np.array([1]), right_on="j")
+print(sorted(m.columns), m["key_0"] if "key_0" in m else m["j"])
+
+### merge array key list
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"j": [1], "w": [1]})
+arr = np.array([1])
+m = a.merge(b, left_on=[arr], right_on=["j"])
+print(sorted(m.columns))
+
+### merge array key both [known failure]
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"w": [1]})
+arr = np.array([1])
+m = a.merge(b, left_on=[arr], right_on=[arr])
+print(sorted(m.columns), m["key_0"])
+
+### merge on series
+a = pd.DataFrame({"v": [1]}); b = pd.DataFrame({"w": [1]})
+s = pd.Series([1], name="kk")
+m = a.merge(b, left_on=s, right_on=s)
+print(sorted(m.columns))
+
+### merge on empty
+a = pd.DataFrame({"k": [1], "v": [1]}); s = pd.Series([5], name="w")
+m = a.merge(s, left_index=True, right_index=True)
+print(m["w"])
+
+### join series
+a = pd.DataFrame({"k": [1]}); s = pd.Series([5], name="w")
+print(a.join(s)["w"])
+
+### align
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+a, b = a.align(b)
+print(a["j"], b["k"])
+
+### arith union
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+print((a + b)["j"])
+
+### iadd [known failure]
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+a += b
+print(sorted(a.columns), a["j"] if "j" in a.columns else 0)
+
+### mul series
+a = pd.DataFrame({"k": [1]}); s = pd.Series([1, 2], index=["k", "z"])
+c = a * s
+print(c["z"])
+
+### imul series
+a = pd.DataFrame({"k": [1]}); s = pd.Series([1, 2], index=["k", "z"])
+a = a * s
+print(a["z"])
+
+### where frame
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+print(a.where(a > 0, b)["k"])
+
+### combine first
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+print(a.combine_first(b)["j"])
+
+### update
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"k": [2]})
+a.update(b); print(a["k"])
+
+### fillna dict extra
+a = pd.DataFrame({"k": [1]})
+print(a.fillna({"zz": 1})["k"], a.replace({"zz": 1}), a.round({"zz": 1}))
+
+### astype missing raises
+a = pd.DataFrame({"k": [1]})
+a.astype({"zz": int})
+
+### filter
+a = pd.DataFrame({"kab": [1], "z": [1]})
+print(a.filter(like="ka")["kab"], a.filter(regex="^k").kab, a.filter(["z", "nope"])["z"])
+
+### reindex like
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+print(a.reindex_like(b)["j"], a.reindex(columns=b.columns)["j"])
+
+### reindex positional columns
+a = pd.DataFrame({"k": [1]})
+print(a.reindex(columns=["k", "q"])["q"], a.reindex(["q"], axis="columns")["q"])
+
+### describe
+a = pd.DataFrame({"k": [1]})
+print(a.describe()["k"], a.describe().T["mean"], a.describe().reset_index()["index"])
+
+### corr reset
+a = pd.DataFrame({"k": [1, 2], "j": [2, 3]})
+print(a.corr().reset_index()["index"], a.corr()["k"])
+
+### select_dtypes
+a = pd.DataFrame({"k": [1, 2], "j": ["x", "y"]})
+print(a.select_dtypes("number")["k"])
+
+### agg
+a = pd.DataFrame({"k": [1, 2]})
+print(a.agg(["sum"])["k"], a.agg({"k": "sum"})["k"], a.agg({"k": ["sum"]})["k"], a.agg("sum")["k"])
+
+### agg named
+a = pd.DataFrame({"k": [1, 2]})
+print(a.agg(tot=("k", "sum")))
+
+### agg axis
+a = pd.DataFrame({"k": [1, 2]})
+print(a.agg(["sum", "mean"], axis=1)["mean"])
+
+### apply expand
+a = pd.DataFrame({"k": [1, 2]})
+b = a.apply(lambda r: pd.Series({"z": r["k"]}), axis=1)
+print(b["z"])
+
+### assign lambda
+a = pd.DataFrame({"k": [1, 2]})
+print(a.assign(z=lambda d: d["k"], y=lambda d: d["z"])["y"])
+
+### assign shadow lambda [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+print(a.assign(z=lambda d: (lambda d: d["q"])({"q": 1}))["z"])
+
+### assign lambda nested rebinding [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+print(a.assign(z=lambda d: [d["q"] for d in [{"q": 1}, {"q": 1}]])["z"])
+
+### assign lambda guard [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+print(a.assign(z=lambda d: d["q"] if "q" in d else 0)["z"])
+
+### assign lambda reassign
+a = pd.DataFrame({"k": [1, 2]})
+print(a.assign(z=lambda d: d.assign(q=1)["q"])["z"])
+
+### dropna subset [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+print(a.dropna(subset=["k"])["k"], a.dropna(axis=1, subset=[0]))
+
+### dropna axis columns kw [known failure]
+a = pd.DataFrame({"k": [1, 2]}, index=["r", "s"])
+print(a.dropna(axis="columns", subset=["r"])["k"])
+
+### sort_values axis1 pos
+a = pd.DataFrame({"k": [1, 2]}, index=["r", "s"])
+print(a.sort_values("r", axis=1)["k"], a.sort_values(by="r", axis="columns")["k"])
+
+### sort_values axis var [known failure]
+ax = int("1")
+a = pd.DataFrame({"k": [1, 2]}, index=["r", "s"])
+print(a.sort_values("r", axis=ax)["k"])
+
+### drop axis var
+ax = int("0")
+a = pd.DataFrame({"k": [1, 2]}, index=["r", "s"])
+print(a.drop("r", axis=ax)["k"])
+
+### drop index columns both
+a = pd.DataFrame({"k": [1, 2]}, index=["r", "s"])
+print(a.drop(index="r")["k"], a.drop("r")["k"], a.drop(labels="r", axis=0)["k"])
+
+### drop errors var [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+e = str("ignore")
+print(a.drop(columns="zz", errors=e)["k"])
+
+### drop errors kwargs [known failure]
+a = pd.DataFrame({"k": [1, 2]})
+o = dict(errors="ignore")
+print(a.drop(columns="zz", **o)["k"])
+
+### drop columns intersection
+a = pd.DataFrame({"k": [1, 2]})
+print(a.drop(columns=[c for c in ["zz"] if c in a]))
+
+### to_csv columns
+a = pd.DataFrame({"k": [1, 2]})
+a.to_csv("x.csv", columns=["k"], index_label="id")
+
+### nlargest
+a = pd.DataFrame({"k": [1, 2]})
+print(a.nlargest(1, "k")["k"], a.nlargest(1, columns=["k"]))
+
+### set_index drop False
+a = pd.DataFrame({"k": [1, 2], "j": [1, 2]})
+print(a.set_index("k", drop=False)["k"], a.set_index(["k", "j"]).reset_index()["j"], a.set_index("k").reset_index()["k"])
+
+### set_index append
+a = pd.DataFrame({"k": [1, 2], "j": [1, 2]})
+print(a.set_index("k", append=True).reset_index()["level_0"])
+
+### set_index tuple of series
+a = pd.DataFrame({"k": [1, 2], "j": [1, 2]})
+s = pd.Series([3, 4], name="zz")
+print(a.set_index(s).reset_index()["zz"], a.set_index([s, "k"]).reset_index()["zz"])
+
+### set_index tuple key var drop var [known failure]
+d = bool(0)
+a = pd.DataFrame({"k": [1, 2], "j": [1, 2]})
+print(a.set_index("k", drop=d)["k"])
+
+### rename_axis reset
+a = pd.DataFrame({"k": [1, 2]})
+print(a.rename_axis("id").reset_index()["id"], a.rename_axis(index="id").reset_index()["id"])
+
+### reset index names
+a = pd.DataFrame({"k": [1, 2]})
+print(a.reset_index(names="id")["id"], a.reset_index(names=["id"])["id"])
+
+### reset index drop var
+d = bool(0)
+a = pd.DataFrame({"k": [1, 2]})
+print(a.reset_index(drop=d)["index"])
+
+### reset_index after index assign
+a = pd.DataFrame({"k": [1, 2]})
+a.index = pd.Index([3, 4], name="id")
+print(a.reset_index()["id"])
+
+### reset_index after set_index with var list
+keys = ["k"]
+a = pd.DataFrame({"k": [1, 2], "j": [1, 1]})
+print(a.set_index(keys).reset_index()["k"])
+
+### reset_index from read_csv index_col
+a = pd.read_csv("abc.csv", index_col=0, usecols=["a", "b"])
+print(a.reset_index()["a"])
+
+### resample
+a = pd.DataFrame({"v": [1, 2]}, index=pd.date_range("2020", periods=2, name="dt"))
+print(a.resample("D").sum().reset_index()["dt"], a.resample("D").sum()["v"])
+
+### resample default name
+a = pd.DataFrame({"v": [1, 2], "t": pd.date_range("2020", periods=2)})
+print(a.resample("D", on="t").sum().reset_index()["t"])
+
+### groupby grouper
+a = pd.DataFrame({"v": [1, 2], "t": pd.date_range("2020", periods=2)})
+print(a.groupby(pd.Grouper(key="t", freq="D")).sum().reset_index()["t"])
+
+### groupby series
+a = pd.DataFrame({"v": [1, 2], "t": [1, 2]})
+print(a.groupby(a["t"]).sum().reset_index()["t"], a.groupby(["t", a["v"]]).size().reset_index()["v"] if False else 0)
+
+### groupby callable
+a = pd.DataFrame({"v": [1, 2], "t": [1, 2]})
+print(a.groupby(lambda i: i).sum()["v"])
+
+### groupby as_index False nth
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+print(a.groupby("t").nth(0)["t"], a.groupby("t").head(1)["t"], a.groupby("t").cumsum()["v"], a.groupby("t").ngroup())
+
+### groupby filter
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+print(a.groupby("t").filter(lambda g: len(g) > 1)["t"])
+
+### groupby group_keys apply
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+print(a.groupby("t").apply(lambda g: g.head(1)).reset_index()["level_1"])
+
+### groupby namedagg col func
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+r = a.groupby("t", as_index=False).agg(tot=("v", "sum"), n=pd.NamedAgg(column="v", aggfunc="count"))
+print(r["tot"], r["n"], r["t"])
+
+### groupby agg kwargs unpack
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+spec = {"tot": ("v", "sum")}
+r = a.groupby("t").agg(**spec).reset_index()
+print(r["tot"], r["t"])
+
+### groupby attribute sel
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+print(a.groupby("t").v.sum().reset_index()["v"], a.groupby("t").v.sum())
+
+### groupby same name
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1]})
+print(a.groupby("t")["t"].count().reset_index(name="n")["n"])
+
+### groupby two keys unstack
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1], "u": ["x", "y"]})
+r = a.groupby(["t", "u"])["v"].sum().unstack()
+print(r["x"], r.reset_index()["t"])
+
+### groupby two keys unstack frame
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1], "u": ["x", "y"]})
+r = a.groupby(["t", "u"]).sum().unstack("u")
+print(r["v"]["x"])
+
+### groupby reset_index level
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1], "u": ["x", "y"]})
+r = a.groupby(["t", "u"])["v"].sum().reset_index(level=1)
+print(r["u"], r["v"])
+
+### groupby as_index False agg list
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1], "u": [1, 2]})
+r = a.groupby("t", as_index=False)["v"].agg(["min", "max"])
+print(r["min"], r["t"])
+
+### groupby cols list var mutated
+cols = ["t"]
+a = pd.DataFrame({"v": [1, 2], "t": [1, 1], "u": [1, 2]})
+cols += ["u"]
+r = a.groupby(cols).sum().reset_index()
+print(r["u"])
+
+### try corrupts alias
+df = pd.DataFrame({"a": [1]})
+orig = df
+try:
+    df = df.rename(columns={"a": "b"})
+except ValueError:
+    pass
+print(orig["a"], df["b"])
+
+### if with alias ok
+df = pd.DataFrame({"a": [1]})
+orig = df
+if len(df):
+    df = pd.DataFrame({"b": [1]})
+else:
+    df = pd.DataFrame({"b": [1]})
+print(orig["a"])
+
+### self ref constructor index
+df = pd.DataFrame({"a": [1], "c": [2]}).set_index("a")
+df = pd.DataFrame(df, columns=["c"])
+print(df.reset_index()["a"])
+
+### self ref constructor groupby
+df = pd.DataFrame({"a": [1], "c": [2]})
+df = df.groupby("a").sum()
+df = pd.DataFrame({"tot": df["c"]})
+print(df.reset_index()["a"])
+
+### self ref merge
+df = pd.DataFrame({"a": [1], "c": [2]}).set_index("a")
+o = pd.DataFrame({"z": [1]}, index=[1])
+df = o.join(df)
+print(df.reset_index()["index"])
+
+### index name shared through op [known failure]
+a = pd.DataFrame({"a": [1]})
+b = a * 2
+b.index.name = "id"
+print(a.reset_index().columns.tolist(), a.reset_index()["id"])
+
+### empty frame subset [known failure]
+df = pd.DataFrame(columns=["a"])
+df = df.drop_duplicates(subset=["zz"])
+
+### helper try except keyerror [known failure]
+def get(df):
+    try:
+        return df["z"]
+    except KeyError:
+        return None
+get(pd.DataFrame({"a": [1]}))
+
+### helper isinstance branch [known failure]
+def f(x):
+    if isinstance(x, dict):
+        return x["z"]
+    return x["a"]
+f(pd.DataFrame({"a": [1]}))
+
+### helper default none
+def f(df, group=None):
+    if group is not None:
+        return df.groupby(group).sum()
+    return df
+f(pd.DataFrame({"a": [1]}))
+
+### helper default none 2
+def f(df, col=None):
+    if col is None:
+        col = "a"
+    return df[col]
+f(pd.DataFrame({"a": [1]}))
+
+### helper col in columns else [known failure]
+def f(df, col):
+    if col in df.columns:
+        return df[col]
+    return df["a"]
+f(pd.DataFrame({"a": [1]}), "zz")
+
+### helper list arg
+def f(df, cols):
+    return df[cols]
+f(pd.DataFrame({"a": [1]}), ["a"])
+
+### helper loops columns
+def f(df, cols):
+    for c in cols:
+        if c not in df: df[c] = 0
+    return df[cols]
+f(pd.DataFrame({"a": [1]}), ["a", "b"])
+
+### helper dispatch by name [known failure]
+def feat(df, name):
+    if name == "x":
+        df["x"] = 1
+    elif name == "y":
+        df["y"] = df["x"] + 1
+    return df
+df = pd.DataFrame({"a": [1]})
+df = feat(df, "x")
+df = feat(df, "y")
+print(df["y"])
+
+### helper dispatch match [known failure]
+def feat(df, name):
+    match name:
+        case "x": return df["x"]
+        case _: return df["y"]
+feat(pd.DataFrame({"x": [1]}), "x"); feat(pd.DataFrame({"y": [1]}), "y")
+
+### helper early return empty [known failure]
+def f(df):
+    if df.empty:
+        return df
+    return df["a"]
+f(pd.DataFrame())
+f(pd.DataFrame({"a": [1]}))
+
+### helper early return len [known failure]
+def f(df):
+    if len(df) == 0:
+        return df
+    return df["a"]
+f(pd.DataFrame(columns=["b"]))
+
+### accumulate empty
+res = pd.DataFrame()
+for i in range(3):
+    res = pd.concat([res, pd.DataFrame({"a": [i]})])
+print(res["a"])
+
+### accumulate None
+res = None
+for i in range(3):
+    d = pd.DataFrame({"a": [i]})
+    res = d if res is None else pd.concat([res, d])
+print(res["a"])
+
+### accumulate merge
+res = pd.DataFrame({"k": [1]})
+for n in ["x", "y"]:
+    d = pd.DataFrame({"k": [1], "v": [1]}).rename(columns={"v": n})
+    res = res.merge(d, on="k")
+print(res["x"], res["y"])
+
+### accumulate merge overlapping suffix
+res = pd.DataFrame({"k": [1], "v": [0]})
+for n in ["x", "y"]:
+    d = pd.DataFrame({"k": [1], "v": [1]})
+    res = res.merge(d, on="k", suffixes=("", "_" + n))
+print(res["v_x"], res["v_y"])
+
+### accumulate merge const suffix
+res = pd.DataFrame({"k": [1]})
+for n in range(2):
+    d = pd.DataFrame({"k": [1], "v": [1]})
+    res = res.merge(d, on="k", suffixes=("_l", "_r"))
+print(res["v_l"], res["v_r"])
+
+### accumulate merge once [known failure]
+res = pd.DataFrame({"k": [1]})
+for n in range(1):
+    d = pd.DataFrame({"k": [1], "v": [1]})
+    res = res.merge(d, on="k")
+print(res["v"])
+
+### loop state var flag
+df = pd.DataFrame({"a": [1]})
+done = False
+for i in range(2):
+    if done:
+        print(df["z"])
+    df["z"] = 1
+    done = True
+
+### loop first iteration init
+first = True
+df = pd.DataFrame({"a": [1]})
+for i in range(2):
+    if first:
+        df["acc"] = 0
+        first = False
+    df["acc"] += 1
+print(df["acc"])
+
+### correlated flags
+use = True
+df = pd.DataFrame({"a": [1]})
+if use:
+    df["z"] = 1
+if use:
+    print(df["z"])
+
+### correlated flags drop
+use = False
+df = pd.DataFrame({"a": [1], "t": [1]})
+if use:
+    df = df.drop(columns="t")
+if not use:
+    df = df.drop(columns="t")
+print(df["a"])
+
+### return in try finally
+def f():
+    df = pd.DataFrame({"a": [1]})
+    try:
+        return df["a"]
+    finally:
+        df["b"] = 1
+        print(df["b"])
+f()
+
+### aug assign loc missing [known failure]
+df = pd.DataFrame({"a": [1]})
+df.loc[0, "zz"] += 1
+
+### chained assign
+df = pd.DataFrame({"a": [1]})
+df["zz"][0] = 1
+
+### func arg missing
+df = pd.DataFrame({"a": [1]})
+print(len(df["zz"]))
+
+### fstring read
+df = pd.DataFrame({"a": [1]})
+print(f"{df['zz']}")
+
+### return read
+def f():
+    df = pd.DataFrame({"a": [1]})
+    return df["zz"]
+f()
+
+### method read [known failure]
+class A:
+    def f(self):
+        self.df = pd.DataFrame({"a": [1]})
+        return self.df["zz"]
+A().f()
+
+### attr container read [known failure]
+d = {"x": pd.DataFrame({"a": [1]})}
+d["x"]["zz"]
+
+### list comp missing
+df = pd.DataFrame({"a": [1]})
+[df["zz"] for _ in range(2)]
+
+### loc scalar row missing [known failure]
+df = pd.DataFrame({"a": [1]})
+df.loc[0, "zz"]
+
+### loc list missing
+df = pd.DataFrame({"a": [1]})
+df.loc[:, ["a", "zz"]]
+
+### set selection tuple
+df = pd.DataFrame({"a": [1]})
+df[["a", "zz"]]
+
+### groupby missing
+df = pd.DataFrame({"a": [1]})
+df.groupby("a")["zz"].sum()
+
+### groupby list missing [known failure]
+df = pd.DataFrame({"a": [1, 2, 3]})
+df.groupby(["a", "zz"]).sum()
+
+### groupby agg missing
+df = pd.DataFrame({"a": [1]})
+df.groupby("a").agg({"zz": "sum"})
+
+### groupby attr missing [known failure]
+df = pd.DataFrame({"a": [1]})
+df.groupby("a").zz.sum()
+
+### iterrows missing [known failure]
+df = pd.DataFrame({"a": [1]})
+for _, r in df.iterrows(): r["zz"]
+
+### pipe lambda missing [known failure]
+df = pd.DataFrame({"a": [1]})
+df.pipe(lambda d: d["zz"])
+
+### rename missing raise [known failure]
+df = pd.DataFrame({"a": [1]})
+df.rename(columns={"zz": "b"}, errors="raise")
+
+### drop after rename
+df = pd.DataFrame({"a": [1]}).rename(columns={"a": "b"})
+df["a"]
+
+### global const cols
+COLS = ["a", "zz"]
+df = pd.DataFrame({"a": [1]})
+df[COLS]
+
+### loop over cols
+df = pd.DataFrame({"a": [1]})
+for c in ["a", "zz"]: df[c]
+
+### df from function param unknown -> select
+def f(df):
+    df = df[["a", "b"]]
+    return df["zz"]
+f(pd.DataFrame({"a": [1], "b": [1]}))
+
+### series read after select
+df = pd.DataFrame({"a": [1]})
+df.sort_values(by="zz")
+
+### where missing
+df = pd.DataFrame({"a": [1]})
+np.where(df["zz"] > 0, 1, 0)
+
+### star list columns [known failure]
+c = ["a"]
+df = pd.DataFrame({"a": [1]})
+df[[*c, "zz"]]
+
+### tuple assign create [known failure]
+df = pd.DataFrame({"a": [1]})
+df2, n = pd.DataFrame({"b": [1]}), 1
+df2["zz"]
+
+### walrus missing
+if (df := pd.DataFrame({"a": [1]})) is not None: df["zz"]
+
+### list of dict loops [known failure]
+rows = []
+for i in range(2): rows.append({"a": i, "b": i})
+df = pd.DataFrame(rows)
+df["zz"]
+
+### numpy cols
+df = pd.DataFrame(np.zeros((1, 2)), columns=["a", "b"])
+df["zz"]
+
+### to_datetime
+df = pd.DataFrame({"a": [1]})
+df["d"] = pd.to_datetime(df["zz"])
+
+### column assign expr with call
+df = pd.DataFrame({"a": [1]})
+df["d"] = np.log(df["zz"]) + df["a"]
+
+### bool mask missing
+df = pd.DataFrame({"a": [1]})
+df[(df["a"] > 0) & (df["zz"] > 0)]
+
+### merge on missing
+a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
+a.merge(b, on="k")
+
+### set_index missing
+pd.DataFrame({"a": [1]}).set_index("zz")
+
+### drop missing pos
+pd.DataFrame({"a": [1]}).drop("zz", axis=1)
+
+### columns comp [known failure]
+df = pd.DataFrame({"a": [1]})
+df.columns = [c.upper() for c in df.columns]
+df["a"]
+
+### astype missing
+pd.DataFrame({"a": [1]}).astype({"zz": int})
+
+### pop missing
+pd.DataFrame({"a": [1]}).pop("zz")
+
+### del missing
+df = pd.DataFrame({"a": [1]})
+del df["zz"]
+
+### insert after missing
+df = pd.DataFrame({"a": [1]})
+df.insert(0, "b", df["zz"])
+
+### assign missing lambda
+pd.DataFrame({"a": [1]}).assign(b=lambda d: d["zz"])
+
+### agg named missing
+pd.DataFrame({"a": [1]}).groupby("a").agg(x=("zz", "sum"))
+
+### nested function missing [known failure]
+def outer():
+    df = pd.DataFrame({"a": [1]})
+    def inner():
+        return df["zz"]
+    return inner()
+outer()
+
+### module frame in function [known failure]
+df = pd.DataFrame({"a": [1]})
+def f(): return df["zz"]
+f()
+
+### func mutating via closure list [known failure]
+df = pd.DataFrame({"a": [1]})
+jobs = []
+jobs.append(df)
+def work():
+    for j in jobs: j["z"] = 1
+work()
+print(df["z"])
+
+### class storing then mutate [known failure]
+class Model:
+    def __init__(self, data): self.data = data
+    def prep(self): self.data["z"] = 1
+df = pd.DataFrame({"a": [1]})
+m = Model(df)
+m.prep()
+print(df["z"])
+
+### external function mutate via module [known failure]
+import types
+utils = types.SimpleNamespace(add=lambda d: d.insert(0, "z", 1))
+df = pd.DataFrame({"a": [1]})
+utils.add(df)
+print(df["z"])
+
+### dict of frames loop items [known failure]
+a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"a": [1]})
+frames = {"x": a, "y": b}
+for name, d in frames.items():
+    d["src"] = name
+print(pd.concat([a, b])["src"])
+
+### loop clean columns inplace [known failure]
+a = pd.DataFrame({"A ": [1]}); b = pd.DataFrame({"B ": [1]})
+for d in (a, b):
+    d.columns = d.columns.str.strip()
+print(a["A"])
+
+### loop rename inplace [known failure]
+a = pd.DataFrame({"A": [1]}); b = pd.DataFrame({"A": [1]})
+for d in [a, b]:
+    d.rename(columns={"A": "x"}, inplace=True)
+print(a["x"])
+
+### multi assign zero [known failure]
+df = pd.DataFrame({"a": [1]})
+df["x"] = df["y"] = 0
+df["z"] = df["x"] + df["y"]
+
+### with excel writer style
+import contextlib
+@contextlib.contextmanager
+def cm(): yield 1
+df = pd.DataFrame({"a": [1]})
+with cm() as w:
+    df["b"] = 1
+print(df["b"])
+
+### class body config
+class Config:
+    df = "x"
+    COL = "price"
+COL = "a"
+df = pd.DataFrame({"a": [1]})
+print(df[COL])
+
+### dataclass field shadows
+from dataclasses import dataclass
+name = "a"
+@dataclass
+class P:
+    name: str = "zz"
+df = pd.DataFrame({"a": [1]})
+print(df[name])
+
+### enum shadows [known failure]
+import enum
+A = "a"
+class E(enum.Enum):
+    A = "zz"
+df = pd.DataFrame({"a": [1]})
+print(df[A], df[E.A.value] if E.A.value in df else 0)
+
+### guard intersect list
+want = ["a", "zz"]
+df = pd.DataFrame({"a": [1]})
+have = [c for c in want if c in df.columns]
+print(df[have])
+
+### guard drop existing
+df = pd.DataFrame({"a": [1]})
+for c in ["a", "zz"]:
+    if c in df.columns:
+        df = df.drop(columns=c)
+
+### guard while [known failure]
+df = pd.DataFrame({"a": [1]})
+while "zz" in df.columns:
+    df = df.drop(columns="zz")
+
+### guard assert not [known failure]
+df = pd.DataFrame({"a": [1]})
+assert "zz" not in df.columns or df["zz"].any()
+
+### guard walrus [known failure]
+df = pd.DataFrame({"a": [1]})
+if has := "zz" in df.columns:
+    print(df["zz"])
+
+### guard any [known failure]
+df = pd.DataFrame({"a": [1]})
+x = df["zz"].sum() if hasattr(df, "zz") else 0
+
+### guard filter comprehension
+df = pd.DataFrame({"a": [1]})
+print([df[c] for c in ["a", "zz"] if c in df])
+
+### guard groupby [known failure]
+df = pd.DataFrame({"a": [1]})
+if "k" in df.columns:
+    df = df.groupby("k").sum()
+
+### func guard raises [known failure]
+def f(df):
+    if "zz" not in df.columns:
+        raise ValueError
+    return df["zz"]
+try: f(pd.DataFrame({"a": [1]}))
+except ValueError: pass
+
+### main guard
+def main(argv=None):
+    df = pd.DataFrame({"a": [1]})
+    if argv:
+        df["z"] = 1
+    if argv:
+        print(df["z"])
+main()
+
+### type checking import
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    import pandas as pdx
+df = pd.DataFrame({"a": [1]})
+
+### optional import pd
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+df = pd.DataFrame({"a": [1]})
+print(df["a"])
+
+### local func shadows method
+def head(d): return pd.DataFrame({"z": [1]})
+df = pd.DataFrame({"a": [1]})
+print(head(df)["z"])
+
+### func shadows pandas imported name [known failure]
+from pandas import concat
+def concat(xs): return pd.DataFrame({"z": [1]})
+df = pd.DataFrame({"a": [1]})
+print(concat([df])["z"])
+
+### monkeypatched method [known failure]
+_o = pd.DataFrame.head
+pd.DataFrame.head = lambda s: pd.DataFrame({"z": [1]})
+df = pd.DataFrame({"a": [1]})
+print(df.head()["z"])
+pd.DataFrame.head = _o
+
+### series name reuse
+df = pd.DataFrame({"a": [1]})
+df = df["a"]
+print(df[0])
+
+### series to_frame rename reuse
+df = pd.DataFrame({"a": [1]})
+df = df["a"].rename("q").to_frame()
+print(df["q"])
+
+### numpy reuse
+df = pd.DataFrame({"a": [1]})
+df = df.to_numpy()
+print(df[0])
+
+### dict reuse
+df = pd.DataFrame({"a": [1]})
+df = df.to_dict("records")
+print(df[0]["a"])
+
+### dict reuse 2
+df = pd.DataFrame({"a": [1]})
+df = df.iloc[0].to_dict()
+df["q"] = 1; print(df["q"])
+
+### iloc row
+df = pd.DataFrame({"a": [1]})
+row = df.iloc[0]
+row["q"] = 1
+print(row["q"])
+
+### loc bool series col
+df = pd.DataFrame({"a": [1], "b": [2]})
+sub = df.loc[:, df.columns.str.startswith("a")]
+print(sub["a"])
+
+### at row label
+df = pd.DataFrame({"a": [1]}, index=["zz"])
+print(df.at["zz", "a"], df.loc["zz"], df.xs("zz"))
+
+### int slice col
+df = pd.DataFrame({"a": [1]})
+print(df[0:1], df[:], df["zz":] if False else 0)
+
+### label slice
+df = pd.DataFrame({"a": [1]}, index=["r"])
+print(df["r":"r"])
+
+### boolean list
+df = pd.DataFrame({"a": [1, 2]})
+print(df[[True, False]])
+
+### boolean list const
+df = pd.DataFrame({"a": [1, 2]})
+print(df.loc[[True, False], ["a"]], df.loc[:, [True]])
+
+### loc list rows only
+df = pd.DataFrame({"a": [1, 2]}, index=["x", "y"])
+print(df.loc[["x"]], df.loc["x":"y"], df.loc[["x"], :])
+
+### loc callable
+df = pd.DataFrame({"a": [1, 2]})
+print(df.loc[lambda d: d["a"] > 1, "a"], df[lambda d: d["a"] > 1])
+
+### loc multiindex tuple
+df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
+print(df.loc[("x", 1)], df.loc[("x",), "a"], df.loc[["x"], "a"] )
+
+### loc multi list row [known failure]
+df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
+print(df.loc["x", [1]] if False else df.loc[("x", [1]), :])
+
+### loc list pair multiindex [known failure]
+df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
+print(df.loc[["x"], [1]] if False else 0)
+
+### datetime col setter
+df = pd.DataFrame({"d": pd.to_datetime(["2020"])})
+df["y"] = df.d.dt.year
+print(df.y)
+
+### nested groupby column index
+df = pd.DataFrame({"k": [1, 1], "v": [1, 2]})
+g = df.groupby("k")
+df["r"] = 1
+print(g["v"].sum(), df.groupby("k")["r"].sum())
+
+### groupby reuse after mutation
+df = pd.DataFrame({"k": [1, 1], "v": [1, 2]})
+g = df.groupby("k")
+print(g.sum().reset_index()["v"], g.agg({"v": "sum"})["v"])
+
+### assign many kwargs dict comp
+df = pd.DataFrame({"a": [1]})
+df = df.assign(**{f"{c}_2": 1 for c in df.columns})
+print(df["a_2"])
+
+### rename dict comp
+df = pd.DataFrame({"a": [1]})
+df = df.rename(columns={c: c + "_2" for c in df.columns})
+print(df["a_2"])
+
+### rename dict zip
+df = pd.DataFrame({"a": [1]})
+df = df.rename(columns=dict(zip(["a"], ["b"])))
+print(df["b"])
+
+### rename func kw lambda
+df = pd.DataFrame({"a": [1]})
+df.rename(columns=lambda c: c + "2", inplace=True)
+print(df["a2"])
+
+### columns replace inplace
+df = pd.DataFrame({"a": [1]})
+df.columns = df.columns.map(lambda c: c + "2")
+print(df["a2"])
+
+### columns idx set names values
+df = pd.DataFrame({"a": [1], "b": [2]})
+df.columns = [*df.columns[:-1], "z"]
+print(df["z"])
+
+### columns to list modify
+df = pd.DataFrame({"a": [1], "b": [2]})
+cols = df.columns.tolist(); cols[0] = "z"
+df.columns = cols
+print(df["z"])
+
+### columns const list modified before
+cols = ["x", "y"]
+cols[0] = "z"
+df = pd.DataFrame([[1, 2]], columns=cols)
+print(df["z"])
+
+### list var extended in function
+cols = ["x"]
+def ext(): cols.append("z")
+ext()
+df = pd.DataFrame([[1, 2]], columns=cols)
+print(df["z"])
+
+### set var
+cols = {"a", "b"}
+cols.discard("b")
+df = pd.DataFrame({"a": [1]})
+print(df[list(cols)])
+
+### loop over dict mapping mutated
+m = {"a": 1, "zz": 2}
+m.pop("zz")
+df = pd.DataFrame({"a": [1]})
+for c in m: print(df[c])
+
+### loop const break
+df = pd.DataFrame({"a": [1]})
+for c in ["a", "zz"]:
+    print(df[c])
+    break
+
+### loop const try
+df = pd.DataFrame({"a": [1]})
+for c in ["a", "zz"]:
+    try: df[c]
+    except KeyError: df[c] = 0
+
+### loop with sys exit
+import sys
+df = pd.DataFrame({"a": [1]})
+def fail(): raise SystemExit
+for c in ["a", "zz"]:
+    if c == "zz": continue
+    df[c]
+
+### next loop var after
+df = pd.DataFrame({"zz": [1]})
+for c in ["zz"]: pass
+print(df[c])
+
+### loop nested product
+df = pd.DataFrame({"a_x": [1], "a_y": [1]})
+for p in ["a"]:
+    for s in ["x", "y"]:
+        print(df[f"{p}_{s}"])
+
+### loop fstring create
+df = pd.DataFrame({"a": [1]})
+for i in range(3):
+    df[f"l{i}"] = df["a"].shift(i)
+print(df["l0"])
+
+### loop fstring known labels create
+df = pd.DataFrame({"a": [1], "b": [1]})
+for c in ["a", "b"]:
+    df[f"{c}_l"] = df[c]
+print(df["a_l"], df["b_l"])
+
+### loop concat str create
+df = pd.DataFrame({"a": [1], "b": [1]})
+for c in ["a", "b"]:
+    df[c + "_l"] = df[c]
+print(df["a_l"], df["b_l"])
+
+### loop fstring list assign
+df = pd.DataFrame({"a": [1], "b": [1]})
+for c in ["a", "b"]:
+    df[[f"{c}_l", f"{c}_m"]] = 0
+print(df["a_l"], df["b_m"])
+
+### loop rename each
+df = pd.DataFrame({"a": [1], "b": [1]})
+for c in ["a", "b"]:
+    df = df.rename(columns={c: c + "_l"})
+print(df["a_l"], df["b_l"])
+
+### loop rename each fstring
+df = pd.DataFrame({"a": [1], "b": [1]})
+for c in ["a", "b"]:
+    df = df.rename(columns={c: f"{c}_l"})
+print(df["a_l"], df["b_l"])
+
+### loop drop each
+df = pd.DataFrame({"a": [1], "b": [1], "c": [1]})
+for c in ["a", "b"]:
+    df = df.drop(columns=c)
+print(df["c"])
+
+### loop drop each list
+df = pd.DataFrame({"a": [1], "b": [1], "c": [1]})
+for c in ["a", "b"]:
+    df = df.drop(columns=[c])
+print(df["c"])
+
+### loop insert each
+df = pd.DataFrame({"a": [1]})
+for c in ["x", "y"]:
+    df.insert(0, c, 1)
+print(df["x"], df["y"])
+
+### loop assign each
+df = pd.DataFrame({"a": [1]})
+for c in ["x", "y"]:
+    df = df.assign(**{c: 1})
+print(df["x"], df["y"])
+
+### loop pop each
+df = pd.DataFrame({"a": [1], "b": [2]})
+for c in ["a"]:
+    df["z"] = df.pop(c)
+print(df["z"])
+
+### loop const rebinding
+c = "a"
+df = pd.DataFrame({"a": [1]})
+for i in range(2):
+    df[c]
+    c = "b"
+    df[c] = 1
+
+### tuple loop
+df = pd.DataFrame({"a": [1], "b": [2]})
+for c, d in [("a", "b")]: print(df[c], df[d])
+
+### zip loop
+df = pd.DataFrame({"a": [1], "b": [2]})
+for c, d in zip(["a"], ["n"]): df[d] = df[c]
+print(df["n"])
+
+### loc mi scalar,list
+df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
+print(df.loc["x", [1]])
+
+### loc mi list,list
+df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
+print(df.loc[["x"], [1]])
+
+### loc mi via set_index list
+df = pd.DataFrame({"k": ["x", "x"], "j": ["p", "q"], "a": [1, 2]}).set_index(["k", "j"])
+print(df.loc["x", ["p"]])
+
+### loc mi via groupby list
+df = pd.DataFrame({"k": ["x", "x"], "j": ["p", "q"], "a": [1, 2]}).groupby(["k", "j"]).sum()
+print(df.loc["x", ["p"]])
+
+### call store [known failure]
+def f(d): return d
+df = pd.DataFrame({"a": [1]})
+f(df)["z"] = 1
+print(df["z"])
+
+### copy store [known failure]
+df = pd.DataFrame({"a": [1]})
+df.copy()["z"] = 1
+
+### aug col rhs
+df = pd.DataFrame({"a": [1]})
+df["zz"] += df["a"]
+
+### aug ok then read
+df = pd.DataFrame({"a": [1]})
+df["a"] += 1
+df["a"]
+
+### aug in loop
+df = pd.DataFrame({"a": [1]})
+for i in range(2):
+    df["zz"] += i
+
+### aug attr [known failure]
+df = pd.DataFrame({"a": [1]})
+df.zz += 1
+
+### dict built 2 [known failure]
+data = {"b": [1]}
+data["a"] = [1]
+df = pd.DataFrame(data)
+df["zz"]
+
+### dict plain
+data = {"b": [1]}
+df = pd.DataFrame(data)
+df["zz"]
+
+### dict update [known failure]
+data = {"b": [1]}
+data.update({"a": [1]})
+df = pd.DataFrame(data)
+df["zz"]
+
+### tqdm progress_apply
+import sys, types
+m = types.ModuleType("tqdm"); sys.modules["tqdm"] = m
+class tqdm:
+    @staticmethod
+    def pandas(): exec("import pandas as p\np.DataFrame.progress_apply = p.DataFrame.apply")
+m.tqdm = tqdm
+from tqdm import tqdm
+tqdm.pandas()
+df = pd.DataFrame({"a": [1]})
+print(df.progress_apply(lambda r: 1, axis=1))
+print(df["a"])
+
+### hvplot style call
+import sys, types
+m = types.ModuleType("hv2"); sys.modules["hv2"] = m
+exec("import pandas as p\np.DataFrame.hvplot = lambda s: 1", {})
+import hv2
+df = pd.DataFrame({"a": [1]})
+df.hvplot()
+
+### hvplot style sub-attr [known failure]
+exec("import pandas as p\nclass Q:\n  line=1\np.DataFrame.hvp2 = property(lambda s: Q)", {}) if False else None
+import types as t
+exec("import pandas as p", {})
+ns = {}
+exec("import pandas as p\nclass Q:\n    @staticmethod\n    def line(): return 1\np.DataFrame.hvp2 = property(lambda s: Q)", ns)
+df = pd.DataFrame({"a": [1]})
+df.hvp2.line()

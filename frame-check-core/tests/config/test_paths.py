@@ -1,4 +1,4 @@
-import os
+import contextlib
 import tempfile
 from pathlib import Path
 
@@ -69,7 +69,7 @@ def test_any_match(exclude: set[str], target: str, should_exclude: bool):
 
 
 def test_parse_filepath():
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+    with tempfile.TemporaryDirectory() as tmpdir, contextlib.chdir(tmpdir):
         base_path = Path(tmpdir).resolve()
         # Create test files and directories
         (base_path / "file1.py").touch()
@@ -77,7 +77,6 @@ def test_parse_filepath():
         (base_path / "subdir").mkdir()
         (base_path / "subdir" / "file3.py").touch()
         (base_path / "subdir" / "file4.md").touch()
-        os.chdir(base_path)
 
         # Test single file
         files = list(
@@ -117,9 +116,8 @@ def test_parse_filepath():
 
 
 def test_collect_python_files():
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+    with tempfile.TemporaryDirectory() as tmpdir, contextlib.chdir(tmpdir):
         base_path = Path(tmpdir).resolve()
-        os.chdir(base_path)
         # Create test files and directories
         (base_path / "file1.py").touch()
         (base_path / "file2.txt").touch()
