@@ -16,7 +16,6 @@ updates:
           - "pymdown*"
           - "mkdocstrings*"
           - "zensical"
-          - "mkdocs-gen-files"
       dev-tools:
         patterns:
           - "pytest*"
