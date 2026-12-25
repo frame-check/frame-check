@@ -59,6 +59,12 @@ from frame_check_core.config.paths import (
         ({"file[ab].py"}, "filea.py", True),
         ({"file[ab].py"}, "fileb.py", True),
         ({"file[ab].py"}, "filec.py", False),
+        # '**' may have to skip a part that matches what follows it
+        ({"a/**/x/c/m.py"}, "a/x/b/x/c/m.py", True),
+        ({"a/**/x/c/m.py"}, "a/x/c/m.py", True),
+        ({"a/**/x/c/m.py"}, "a/x/b/c/m.py", False),
+        ({"a/**/b/**/m.py"}, "a/b/c/b/m.py", True),
+        ({"a/**/b/**"}, "a/c/b", False),
     ],
 )
 def test_any_match(exclude: set[str], target: str, should_exclude: bool):

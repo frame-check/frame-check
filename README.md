@@ -76,6 +76,8 @@ example.py:12:10: Column 'customer_id' does not exist on DataFrame 'df'.
    = available: Age, City, Name, Salary
 ```
 
+If frame-check is wrong about a line, add a `# frame-check: ignore` comment to it. See [the documentation](https://frame-check.github.io/frame-check/usage/) for the options, the exit status and the configuration.
+
 ## Key Benefits
 
 - 🚀 **Catch errors early** - Find column access issues during development, not production

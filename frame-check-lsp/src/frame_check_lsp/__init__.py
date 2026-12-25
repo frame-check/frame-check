@@ -1,12 +1,11 @@
-import ast
 import contextlib
-import re
 import sys
 
 from frame_check_core import Checker
 from frame_check_core.diagnostic import Diagnostic
 from frame_check_core.diagnostic.region import CodeRegion
 from frame_check_core.labels import sorted_labels
+from frame_check_core.source import split_lines, text_before
 from lsprotocol import types
 from pygls.cli import start_server
 from pygls.lsp.server import LanguageServer
@@ -17,15 +16,6 @@ fc = Checker()
 
 # Published diagnostics with the edit that fixes them, for code actions
 _quick_fixes: dict[str, list[tuple[types.Diagnostic, str, types.TextEdit]]] = {}
-
-
-def _split_lines(source: str) -> list[str]:
-    """
-    Split `source` where both Python and LSP do.
-
-    (`str.splitlines` also splits on form feeds and Unicode separators.)
-    """
-    return re.split(r"\r\n|\r|\n", source)
 
 
 def _to_range(
@@ -40,7 +30,7 @@ def _to_range(
 
     def position(row: int, col: int) -> types.Position:
         line = lines[row - 1] if row <= len(lines) else ""
-        before = line.encode()[:col].decode(errors="ignore")
+        before = text_before(line, col)
         return types.Position(row - 1, codec.client_num_units(before))
 
     return types.Range(
@@ -84,7 +74,7 @@ async def frame_diagnostics(
     global fc
     text_doc = ls.workspace.get_text_document(params.text_document.uri)
     contents = text_doc.source
-    lines = _split_lines(contents)
+    lines = split_lines(contents)
     codec = ls.workspace.position_codec
     ls_diagnostics: list[types.Diagnostic] = []
     uri = text_doc.uri
@@ -92,9 +82,8 @@ async def frame_diagnostics(
     # Clear previous quick fixes for this document
     _quick_fixes[uri] = []
 
-    with contextlib.suppress(SyntaxError):
-        tree = ast.parse(contents)
-        fc = fc.check(tree)
+    with contextlib.suppress(SyntaxError, RecursionError):
+        fc = Checker.check(contents)
         for diagnostic in fc.diagnostics:
             ls_diagnostic = types.Diagnostic(
                 range=_to_range(diagnostic.region, lines, codec),

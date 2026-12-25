@@ -11,13 +11,16 @@ DataFrame column access patterns from Python AST nodes.
 
 import ast
 from dataclasses import dataclass
-
-from typing_extensions import TypeIs
+from typing import TYPE_CHECKING
 
 from frame_check_core.labels import Label
 
+if TYPE_CHECKING:
+    # In `typing` from Python 3.13. Not installed with this package
+    from typing_extensions import TypeIs
 
-def is_name(node: ast.expr) -> TypeIs[ast.Name]:
+
+def is_name(node: ast.expr) -> "TypeIs[ast.Name]":
     """
     Check if an AST expression is a Name node.
 
@@ -35,7 +38,7 @@ def is_name(node: ast.expr) -> TypeIs[ast.Name]:
     return type(node) is ast.Name
 
 
-def is_constant(node: ast.expr) -> TypeIs[ast.Constant]:
+def is_constant(node: ast.expr) -> "TypeIs[ast.Constant]":
     """
     Check if an AST expression is a Constant node.
 
@@ -53,7 +56,7 @@ def is_constant(node: ast.expr) -> TypeIs[ast.Constant]:
     return type(node) is ast.Constant
 
 
-def is_subscript(node: ast.expr) -> TypeIs[ast.Subscript]:
+def is_subscript(node: ast.expr) -> "TypeIs[ast.Subscript]":
     """
     Check if an AST expression is a Subscript node.
 
@@ -71,7 +74,7 @@ def is_subscript(node: ast.expr) -> TypeIs[ast.Subscript]:
     return type(node) is ast.Subscript
 
 
-def is_binop(node: ast.expr) -> TypeIs[ast.BinOp]:
+def is_binop(node: ast.expr) -> "TypeIs[ast.BinOp]":
     """
     Check if an AST expression is a BinOp (binary operation) node.
 
@@ -89,7 +92,7 @@ def is_binop(node: ast.expr) -> TypeIs[ast.BinOp]:
     return type(node) is ast.BinOp
 
 
-def is_call(node: ast.expr) -> TypeIs[ast.Call]:
+def is_call(node: ast.expr) -> "TypeIs[ast.Call]":
     """
     Check if an AST expression is a Call node.
 
@@ -107,7 +110,7 @@ def is_call(node: ast.expr) -> TypeIs[ast.Call]:
     return type(node) is ast.Call
 
 
-def is_attribute(node: ast.expr) -> TypeIs[ast.Attribute]:
+def is_attribute(node: ast.expr) -> "TypeIs[ast.Attribute]":
     """
     Check if an AST expression is an Attribute node.
 

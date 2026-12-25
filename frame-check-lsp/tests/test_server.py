@@ -119,6 +119,16 @@ def test_diagnostics_follow_the_document():
     assert fixed == []
 
 
+def test_ignore_comments():
+    source = FRAME + 'df["Amuont"]  # frame-check: ignore\n'
+    assert drive(lambda editor: editor.open(source)) == []
+
+
+def test_deeply_nested_code():
+    source = FRAME + "x = " + " + ".join(["1"] * 2000) + '\ndf["Amuont"]\n'
+    assert len(drive(lambda editor: editor.open(source))) == 1
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [

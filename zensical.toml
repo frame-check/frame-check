@@ -42,6 +42,9 @@ toggle = { icon = "material/brightness-4", name = "Switch to system preference" 
 Home = "index.md"
 
 [[project.nav]]
+"Command Line" = "usage.md"
+
+[[project.nav]]
 "Editor Integrations" = "editor.md"
 
 [[project.nav]]
