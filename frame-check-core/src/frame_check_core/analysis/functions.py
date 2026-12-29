@@ -19,6 +19,7 @@ from frame_check_core.analysis.state import _FrameSchema
 from frame_check_core.analysis.syntax import (
     _collect_bound_names,
     _keyword,
+    _names_in,
     _root_name,
     _walrus_targets,
 )
@@ -125,8 +126,10 @@ def _label_like(value: Result) -> bool:
     return is_label(value) or isinstance(value, (list, dict, Pending))
 
 
+_BUILTINS = frozenset(dir(builtins))
+
 # Functions that don't change a frame passed to them
-_READ_ONLY_FUNCTIONS = frozenset({*dir(builtins), "display", "pprint", "show"})
+_READ_ONLY_FUNCTIONS = _BUILTINS | {"display", "pprint", "show"}
 
 
 # How the names of functions start that don't change a frame either
@@ -335,21 +338,29 @@ class Functions(Conditions):
                         self._untrack(name)
                 return
             case ast.Name(id=name):
-                if name != "map" and not (
-                    any(map(self._may_escape, arguments))
-                    and name in self._module_scan().functions
+                if not any(map(self._may_escape, arguments)):
+                    return
+                if name != "map" and (
+                    name in self._imported
+                    or (name in _BUILTINS and name not in self._bound)
+                    or name not in self._module_scan().functions
                 ):
                     return
             case ast.Attribute(attr=name):
-                if self._pandas_function(call.func) is not None:
+                if name == "eval":
                     match _keyword(call, "target"):
                         case ast.Name(id=target):
                             # pd.eval("b = a * 2", target=df)
                             self._untrack(target)
                     return
-                if name not in STORING_METHODS and not (
-                    any(map(self._may_escape, arguments))
-                    and name in self._module_scan().functions
+                if not any(map(self._may_escape, arguments)):
+                    return
+                if name not in STORING_METHODS and (
+                    # Of pandas or another module: df["a"].map(names),
+                    # pd.merge(df, df2), np.where(df, 1, 0)
+                    self._is_frame_root(root := _root_name(call))
+                    or root in self._imported
+                    or name not in self._module_scan().functions
                 ):
                     return
             case _:
@@ -581,9 +592,13 @@ class Functions(Conditions):
             self._functions[node.name] = result
         else:
             self._functions.pop(node.name, None)
-        self._unnoted.append((node, local_names))
-        if any(isinstance(value, (list, dict)) for value in self.definitions.values()):
-            self._note_earlier_writes()
+        self._unnoted.append((node, local_names, None))
+        if changeable := {
+            name
+            for name, value in self.definitions.items()
+            if isinstance(value, (list, dict))
+        }:
+            self._note_earlier_writes(changeable)
 
     def _note_writes(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef, local_names: set[str]
@@ -605,15 +620,20 @@ class Functions(Conditions):
                 known.update(labels)
             self._forget_mutated(base)
 
-    def _note_earlier_writes(self) -> None:
+    def _note_earlier_writes(self, names: set[str]) -> None:
         """
-        Note the changes of the functions defined so far in this scope.
+        Note the changes of the functions of this scope that use `names`.
 
         Done when a frame is bound in it, or a list or dict may change.
         """
         unnoted, self._unnoted = self._unnoted, []
-        for node, local_names in unnoted:
-            self._note_writes(node, local_names)
+        for node, local_names, used in unnoted:
+            if used is None:
+                used = _names_in([node]) - local_names
+            if used.isdisjoint(names):
+                self._unnoted.append((node, local_names, used))
+            else:
+                self._note_writes(node, local_names)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 

@@ -45,6 +45,10 @@ def _with_value(target: ast.Subscript, value: ast.expr) -> ast.Subscript:
     return ast.copy_location(ast.Subscript(value, target.slice, target.ctx), target)
 
 
+# Values that may hold code that runs later (see `_defer`)
+_MAY_DEFER = (ast.Lambda, ast.GeneratorExp, ast.Dict, ast.List, ast.Tuple)
+
+
 class Assignment(Flow):
     """Apply assignments and deletions to the tracked frames."""
 
@@ -261,7 +265,8 @@ class Assignment(Flow):
         become unknown.
         """
         mark = len(self._walrus_bound)
-        self._defer(node.value)
+        if isinstance(node.value, _MAY_DEFER):
+            self._defer(node.value)
         self._visit_assign(node)
         self._escape_assigned(node)
         if len(self._walrus_bound) > mark and not all(
@@ -560,7 +565,7 @@ class Assignment(Flow):
             self._bind_value(target, value)
         if name in self.dfs:
             if self._unnoted:
-                self._note_earlier_writes()
+                self._note_earlier_writes({name})
             if name in self._declared and len(self._scopes) == 1:
                 # A function declares it global, and may rebind it
                 self._untrack(name)

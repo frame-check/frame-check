@@ -347,6 +347,14 @@ def held_names(expr: ast.expr) -> list[str]:
         return [expr.id]
     if isinstance(expr, _HOLDING_NOTHING):
         return []
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        receiver = expr.func.value
+        if isinstance(receiver, (ast.Name, ast.Subscript, ast.Attribute, ast.Call)):
+            # df.head(): a new object, or one that isn't followed
+            return []
+    if isinstance(expr, ast.List):
+        elements = [e for e in expr.elts if not isinstance(e, ast.Constant)]
+        return [name for element in elements for name in held_names(element)]
     return [value.id for value in held_values(expr) if isinstance(value, ast.Name)]
 
 

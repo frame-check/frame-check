@@ -1,7 +1,7 @@
 """Follow branches, loops and try blocks, and merge the states they end in."""
 
 import ast
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
@@ -9,7 +9,11 @@ from frame_check_core.analysis.dynamic_attributes import KEY_ERRORS, catches
 from frame_check_core.analysis.functions import Functions
 from frame_check_core.analysis.name_uses import _reads_every_label
 from frame_check_core.analysis.state import _MISSING, _Exits, _State
-from frame_check_core.analysis.syntax import _collect_target_names, _walrus_targets
+from frame_check_core.analysis.syntax import (
+    _collect_target_names,
+    _names_in,
+    _walrus_targets,
+)
 from frame_check_core.handlers.models import LoopLabels
 from frame_check_core.labels import Label
 from frame_check_core.tracker import Relaxed, Strict, Tracker
@@ -45,32 +49,6 @@ def _matches(pattern: ast.pattern, subject: tuple[Any] | None) -> bool | None:
                 return True
             return None if None in results else False
     return None
-
-
-def _names_in(nodes: Iterable[ast.AST]) -> set[str]:
-    """The names used anywhere in `nodes`."""
-    names: set[str] = set()
-    # Like ast.walk, but quicker, as this runs for every branch
-    pending: list[Any] = list(nodes)
-    while pending:
-        node = pending.pop()
-        cls = type(node)
-        if cls is ast.Name:
-            names.add(node.id)
-        elif cls is ast.Attribute:
-            pending.append(node.value)
-        elif cls is ast.Call:
-            pending.append(node.func)
-            pending += node.args
-            pending += node.keywords
-        elif cls is not ast.Constant:
-            for field in node._fields:
-                value = getattr(node, field, None)
-                if type(value) is list:
-                    pending += [item for item in value if isinstance(item, ast.AST)]
-                elif isinstance(value, ast.AST):
-                    pending.append(value)
-    return names
 
 
 def _raises(body: list[ast.stmt]) -> bool:
@@ -388,11 +366,12 @@ class Flow(Functions):
             reused.add(id(base))
             orders = {t.order for t in outcomes}
             base.order = orders.pop() if len(orders) == 1 else None
-            base.maybe = {
-                column
-                for column in columns
-                if any(column in t.maybe or column not in t.columns for t in outcomes)
-            }
+            in_all = set(outcomes[0].columns)
+            maybe = set(outcomes[0].maybe)
+            for outcome in outcomes[1:]:
+                in_all &= outcome.columns.keys()
+                maybe |= outcome.maybe
+            base.maybe = maybe | (columns.keys() - in_all)
             base.columns = columns
             indexes = {t.index for t in outcomes}
             base.index = indexes.pop() if len(indexes) == 1 else None

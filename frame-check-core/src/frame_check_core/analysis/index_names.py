@@ -329,8 +329,12 @@ class IndexNames(ConstantLabels):
     ) -> bool:
         """Whether `predicate` holds for a frame passed in `args`/`keywords`."""
         for value in [*args, *(kw.value for kw in keywords)]:
+            if isinstance(value, ast.Constant):
+                continue
             elements = (
-                value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+                [e for e in value.elts if not isinstance(e, ast.Constant)]
+                if isinstance(value, (ast.List, ast.Tuple))
+                else [value]
             )
             if any(predicate(e) for e in elements):
                 return True

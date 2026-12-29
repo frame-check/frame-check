@@ -171,10 +171,11 @@ class State(ast.NodeVisitor):
         # Columns that the functions defined so far may add to a frame of an
         # enclosing scope, by its name there (None for unknown columns)
         self._function_writes: dict[str, set[Label] | None] = {}
-        # Functions defined in the current scope, with their local names,
-        # whose changes aren't in _function_writes yet
+        # Functions defined in the current scope whose changes aren't in
+        # _function_writes yet, with their local names, and the other names
+        # they use (None until needed)
         self._unnoted: list[
-            tuple[ast.FunctionDef | ast.AsyncFunctionDef, set[str]]
+            tuple[ast.FunctionDef | ast.AsyncFunctionDef, set[str], set[str] | None]
         ] = []
         # The modules that imported names come from
         self._imported: dict[str, str] = {}
@@ -309,7 +310,8 @@ class State(ast.NodeVisitor):
             # directly, preserving the mutation check in visit_Attribute.
             if isinstance(node.func, ast.Attribute):
                 self._forget_mutated(node.func.value)
-                self._skip_accessor(node.func)
+                if isinstance(node.func.value, ast.Attribute):
+                    self._skip_accessor(node.func)
                 visit(node.func.value)
             else:
                 visit(node.func)
@@ -487,10 +489,10 @@ class State(ast.NodeVisitor):
 
     def _may_escape(self, expr: ast.expr) -> bool:
         """Whether `_escape` may do anything for `expr`."""
-        return any(
-            name in self.dfs or isinstance(self.definitions.get(name), (list, dict))
-            for name in held_names(expr)
-        )
+        for name in held_names(expr):
+            if name in self.dfs or isinstance(self.definitions.get(name), (list, dict)):
+                return True
+        return False
 
     def _add_columns(self, name: str, labels: Iterable[Label] | None) -> None:
         """Add columns that the frame `name` may have, or any (None)."""
