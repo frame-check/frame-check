@@ -5,7 +5,7 @@ from importlib import metadata
 from frame_check_core import Checker
 from frame_check_core.diagnostic import Diagnostic
 from frame_check_core.diagnostic.region import CodeRegion
-from frame_check_core.labels import sorted_labels
+from frame_check_core.labels import Label, sorted_labels
 from frame_check_core.source import split_lines, text_before
 from lsprotocol import types
 from pygls.cli import start_server
@@ -13,8 +13,9 @@ from pygls.lsp.server import LanguageServer
 from pygls.workspace import PositionCodec
 
 server = LanguageServer("frame-check-lsp", metadata.version("frame-check-lsp"))
-fc = Checker()
 
+# Snapshot the column names so each document's AST can be released.
+_hover_columns: dict[str, dict[str, tuple[Label, ...]]] = {}
 # Published diagnostics with the edit that fixes them, for code actions
 _quick_fixes: dict[str, list[tuple[types.Diagnostic, str, types.TextEdit]]] = {}
 
@@ -72,7 +73,6 @@ def _quick_fix(
 async def frame_diagnostics(
     ls: LanguageServer, params: types.DidOpenTextDocumentParams
 ):
-    global fc
     text_doc = ls.workspace.get_text_document(params.text_document.uri)
     contents = text_doc.source
     lines = split_lines(contents)
@@ -80,11 +80,15 @@ async def frame_diagnostics(
     ls_diagnostics: list[types.Diagnostic] = []
     uri = text_doc.uri
 
-    # Clear previous quick fixes for this document
+    # Discard stale results even if the new text cannot be parsed.
+    _hover_columns.pop(uri, None)
     _quick_fixes[uri] = []
 
     with contextlib.suppress(SyntaxError, RecursionError):
         fc = Checker.check(contents)
+        _hover_columns[uri] = {
+            name: tuple(tracker.columns) for name, tracker in fc.dfs.items()
+        }
         for diagnostic in fc.diagnostics:
             ls_diagnostic = types.Diagnostic(
                 range=_to_range(diagnostic.region, lines, codec),
@@ -112,10 +116,17 @@ async def frame_diagnostics(
                     )
                 )
 
-        # Send diagnostics (moved outside the loop to always run, even with empty diagnostics)
-        ls.text_document_publish_diagnostics(
-            types.PublishDiagnosticsParams(uri=text_doc.uri, diagnostics=ls_diagnostics)
-        )
+    ls.text_document_publish_diagnostics(
+        types.PublishDiagnosticsParams(uri=uri, diagnostics=ls_diagnostics)
+    )
+
+
+@server.feature(types.TEXT_DOCUMENT_DID_CLOSE)
+def close_document(params: types.DidCloseTextDocumentParams) -> None:
+    """Release the cached results for a closed document."""
+    uri = params.text_document.uri
+    _hover_columns.pop(uri, None)
+    _quick_fixes.pop(uri, None)
 
 
 @server.feature(
@@ -176,12 +187,9 @@ def hover(ls: LanguageServer, params: types.HoverParams) -> types.Hover | None:
 
     word = line[word_start:word_end]
 
-    # Check if this word is a known DataFrame
-    if word not in fc.dfs:
+    columns = _hover_columns.get(text_doc.uri, {}).get(word)
+    if columns is None:
         return None
-
-    tracker = fc.dfs[word]
-    columns = list(tracker.columns.keys())
 
     if not columns:
         hover_text = f"**DataFrame `{word}`**\n\nNo columns detected."
