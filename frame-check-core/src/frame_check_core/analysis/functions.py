@@ -8,9 +8,16 @@ from typing import Self
 
 from frame_check_core.analysis.axis_names import _INDEX_PRESERVING_METHODS
 from frame_check_core.analysis.conditions import Conditions
+from frame_check_core.analysis.escapes import (
+    READING_MODULES,
+    STORING_METHODS,
+    column_writes,
+    held_values,
+)
 from frame_check_core.analysis.state import _FrameSchema
 from frame_check_core.analysis.syntax import (
     _collect_bound_names,
+    _keyword,
     _root_name,
     _walrus_targets,
 )
@@ -116,6 +123,14 @@ def _label_like(value: Result) -> bool:
 _READ_ONLY_FUNCTIONS = frozenset({*dir(builtins), "display", "pprint", "show"})
 
 
+# How the names of functions start that don't change a frame either
+_READING_PREFIXES = (
+    *("assert", "check", "describe", "display", "draw", "dump", "export", "info"),
+    *("log", "plot", "print", "render", "save", "send", "show", "store", "test"),
+    *("to_", "upload", "validate", "verify", "view", "write"),
+)
+
+
 class Functions(Conditions):
     """Analyse functions, comprehensions and calls of the module's own helpers."""
 
@@ -174,7 +189,7 @@ class Functions(Conditions):
             source = (
                 arg.id if isinstance(arg, ast.Name) else self._call_alias.get(id(arg))
             )
-            if source in self._quiet:
+            if _root_name(arg) in self._quiet or source in self._quiet:
                 return None
             if source is not None and source in self.dfs:
                 sources[param] = source
@@ -216,13 +231,18 @@ class Functions(Conditions):
         exits = child._unreachable
         if not exits:
             child._record_exit(None)
-        self._apply_effects(child, sources)
+        # pandas 3 passes a shallow copy to the function of `df.pipe(f)`,
+        # older versions `df` itself
+        piped = next(iter(args)) if receiver is not None else None
+        self._apply_effects(child, sources, piped)
         self._applied_calls.add(key)
         result = _merge_returns(child._returns) if exits and child._returns else None
         if result is not None and child._returned_aliases:
             aliases = set(child._returned_aliases)
-            if len(aliases) == 1 and (anchor_name := aliases.pop()) is not None:
-                self._call_alias[key] = sources[anchor_name[1:]]
+            if len(aliases) == 1:
+                anchor_name = aliases.pop()
+                if anchor_name is not None and anchor_name[1:] != piped:
+                    self._call_alias[key] = sources[anchor_name[1:]]
             elif len(aliases) > 1:
                 # A subsequent write through the result may change any of
                 # these inputs, and the other way around. Do not retain
@@ -270,11 +290,67 @@ class Functions(Conditions):
                     return
             case ast.Attribute(value=ast.Name(id="self" | "cls")):
                 pass
+            case ast.Attribute(value=ast.Name(id=module), attr=name) if (
+                self._imported.get(module, "").partition(".")[0]
+                not in {"", *READING_MODULES}
+                and not name.lower().startswith(_READING_PREFIXES)
+            ):
+                # utils.add_columns(df), operator.setitem(df, "a", 1)
+                pass
             case _:
                 return
         for arg in (*call.args, *(kw.value for kw in call.keywords)):
             if isinstance(arg, ast.Name) and arg.id in self.dfs:
                 self._untrack(arg.id)
+
+    def _escape_arguments(self, call: ast.Call) -> None:
+        """
+        Let the arguments of a call be changed indirectly (see `_escape`), if
+        it's to a function of the module that wasn't analysed, or stores them.
+        """
+        arguments = [*call.args, *(kw.value for kw in call.keywords)]
+        match call.func:
+            case ast.Name(id="exec" | "globals"):
+                # They may do anything to any name
+                self.dfs.clear()
+                self.definitions.clear()
+                return
+            case ast.Name(id="setattr") if arguments and isinstance(
+                arguments[0], ast.Name
+            ):
+                match arguments:
+                    case [ast.Name(id=name), ast.Constant(value="columns"), _]:
+                        self._untrack(name)
+                return
+            case ast.Name(id=name):
+                if name == "map":
+                    pass
+                elif name not in self._module_functions():
+                    return
+            case ast.Attribute(attr=name):
+                if self._pandas_function(call.func) is not None:
+                    match _keyword(call, "target"):
+                        case ast.Name(id=target):
+                            # pd.eval("b = a * 2", target=df)
+                            self._untrack(target)
+                    return
+                if name not in STORING_METHODS and name not in self._module_functions():
+                    return
+            case _:
+                return
+        if id(call) in self._applied_calls:
+            return
+        for argument in arguments:
+            self._escape(argument)
+
+    def _defer(self, expr: ast.expr | None) -> None:
+        """Note the lambdas and generators in a value, which run later."""
+        if isinstance(expr, (ast.Lambda, ast.GeneratorExp)):
+            self._deferred.add(id(expr))
+        elif isinstance(expr, (ast.Dict, ast.List, ast.Tuple)):
+            for value in held_values(expr):
+                if value is not expr:
+                    self._defer(value)
 
     def _helper_scope(
         self,
@@ -294,7 +370,12 @@ class Functions(Conditions):
         child._module_name_sets = self._module_name_sets
         child._frame_functions = self._frame_functions
         child._dynamic_attributes = self._dynamic_attributes
+        child._indirect_writes = self._indirect_writes
+        child._module_functions = self._module_functions
+        child._module_bound = self._module_bound
+        child._patched = self._patched
         local = _function_locals(fn)
+        child._imported = {n: m for n, m in self._imported.items() if n not in local}
         child._scopes = [(fn, local)]
         child._bound = self._bound | local
         child._helpers = {n: f for n, f in self._helpers.items() if n not in local}
@@ -334,8 +415,14 @@ class Functions(Conditions):
 
         return child
 
-    def _apply_effects(self, child: Self, sources: dict[str, str]) -> None:
-        """Merge all normal exits for each caller-owned input object."""
+    def _apply_effects(
+        self, child: Self, sources: dict[str, str], piped: str | None = None
+    ) -> None:
+        """
+        Merge all normal exits for each caller-owned input object.
+
+        That of the parameter `piped` may be a copy: it keeps its columns.
+        """
         for anchor in child._inputs:
             source = sources[anchor[1:]]
             effect = _merge_returns([state[anchor] for state in child._effects])
@@ -343,6 +430,11 @@ class Functions(Conditions):
                 self._untrack(source)
             elif source in self.dfs:
                 original = self.dfs[source]
+                if anchor[1:] == piped:
+                    self._add_columns(source, effect.columns)
+                    if original.index != effect.index:
+                        self._mark_named(self._named_index, source)
+                    continue
                 original.set_columns(set(effect.columns))
                 original.index = effect.index
                 original.order = effect.order
@@ -385,6 +477,7 @@ class Functions(Conditions):
 
     def visit_Return(self, node: ast.Return) -> None:
         """Record the frame returned, for the function's result; it ends the body."""
+        self._defer(node.value)
         self.generic_visit(node)
         if not self._unreachable:
             self._record_return(node)
@@ -428,7 +521,7 @@ class Functions(Conditions):
         Args:
             node: The function definition AST node.
         """
-        self._bound.add(node.name)
+        self._rebind(node.name)
         inferable = self._may_infer_return(node)
         local_names = _function_locals(node)
         # The enclosing frames, before the merge of the body's changes into
@@ -467,6 +560,21 @@ class Functions(Conditions):
             self._functions[node.name] = result
         else:
             self._functions.pop(node.name, None)
+        self._note_writes(node, local_names)
+
+    def _note_writes(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, local_names: set[str]
+    ) -> None:
+        """Note what a function changes in the enclosing scopes when called."""
+        for base, labels in column_writes(node):
+            if not isinstance(base, ast.Name) or base.id in local_names:
+                continue
+            known = self._function_writes.setdefault(base.id, set())
+            if labels is None:
+                self._function_writes[base.id] = None
+            elif known is not None:
+                known.update(labels)
+            self._forget_mutated(base)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -535,7 +643,7 @@ class Functions(Conditions):
         Walrus targets in a lambda are local to it, too.
         """
         local_names = _parameter_names(node.args) | _walrus_targets(node.body)
-        self._visit_scope(node, local_names, deferred=False)
+        self._visit_scope(node, local_names, deferred=id(node) in self._deferred)
 
     def _visit_comprehension(
         self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
@@ -558,7 +666,7 @@ class Functions(Conditions):
         self._visit_scope(
             node,
             local_names | walrus_names,
-            deferred=False,
+            deferred=id(node) in self._deferred,
             loop_labels=self._comprehension_labels(node, local_names),
         )
         for name in walrus_names:
@@ -628,7 +736,23 @@ class Functions(Conditions):
             self._unreachable,
             self._conditional,
             self._assigned,
+            self._function_writes,
+            self._imported,
+            self.pandas_aliases,
+            self.pandas_names,
         )
+        self._function_writes = {
+            k: None if v is None else set(v)
+            for k, v in self._function_writes.items()
+            if k not in local_names
+        }
+        self._imported = {
+            k: v for k, v in self._imported.items() if k not in local_names
+        }
+        self.pandas_aliases = self.pandas_aliases - local_names
+        self.pandas_names = {
+            k: v for k, v in self.pandas_names.items() if k not in local_names
+        }
         if deferred:
             # The code runs later, outside of the enclosing blocks
             self._try_states, self._loops, self._withs = [], [], []
@@ -687,6 +811,10 @@ class Functions(Conditions):
                 self._unreachable,
                 self._conditional,
                 self._assigned,
+                self._function_writes,
+                self._imported,
+                self.pandas_aliases,
+                self.pandas_names,
             ) = saved_blocks
 
         # Columns the function may add are kept, and removals ignored, so

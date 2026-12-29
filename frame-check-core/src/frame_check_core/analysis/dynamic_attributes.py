@@ -23,6 +23,13 @@ def catches(expr: ast.expr | None, exceptions: frozenset[str]) -> bool:
     )
 
 
+class _AnyName(set[str]):
+    """Every name: `setattr(df, name, value)` may set any attribute."""
+
+    def __contains__(self, name: object) -> bool:
+        return True
+
+
 def _registers_extension(expr: ast.expr) -> bool:
     """
     Whether `expr` is (a call of) an extension registration function, e.g.
@@ -51,6 +58,10 @@ def _dynamic_attributes(tree: ast.AST) -> set[str]:
     names: set[str] = set()
     for node in ast.walk(tree):
         match node:
+            case ast.Call(
+                func=ast.Name(id="setattr"), args=[ast.Name(id=target), name, _]
+            ) if target not in ("self", "cls") and not isinstance(name, ast.Constant):
+                return _AnyName()
             case ast.Attribute(attr=attr, ctx=ast.Store() | ast.Del()):
                 names.add(attr)
             case ast.Call(

@@ -152,6 +152,10 @@ class Flow(Functions):
             [node.body, node.orelse],
         )
 
+    def _store(self, target: ast.expr) -> None:
+        """Defined in `Assignment`."""
+        raise NotImplementedError
+
     def _decide(self, test: ast.expr) -> bool | None:
         """
         Whether a condition is certainly true or false (see `Conditions`).
@@ -394,6 +398,7 @@ class Flow(Functions):
         if loop is None or not isinstance(node.iter, ast.Name):
             self._forget_mutated(node.iter)
         self.visit(node.iter)
+        self._escape(node.iter)
         names = self._with_aliases(_names_in([node]))
         unbound = self._unbound(names)
         before = self._copy_state(names)
@@ -406,6 +411,7 @@ class Flow(Functions):
         _collect_target_names(node.target, targets)
         for name in targets:
             self._forget(name)
+        self._store(node.target)
         loop_labels = None
         if loop is not None:
             name, labels = loop
@@ -640,6 +646,8 @@ class Flow(Functions):
             self._grouped.pop(key, None)
             self._evaluated_calls.discard(key)
             self._skip_subscripts.discard(key)
+            self._applied_inplace.discard(key)
+            self._applied_calls.discard(key)
 
     def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
         """
@@ -767,6 +775,7 @@ class Flow(Functions):
                 _collect_target_names(item.optional_vars, targets)
                 for name in targets:
                     self._forget(name)
+                self._store(item.optional_vars)
         catching = any(_catches_exceptions(context) for context in contexts)
         caught = any(
             _catches_exceptions(context)

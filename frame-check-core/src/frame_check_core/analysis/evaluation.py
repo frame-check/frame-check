@@ -32,7 +32,7 @@ from frame_check_core.handlers.models import (
     get_result,
     parse_args,
 )
-from frame_check_core.labels import Label, literal_label
+from frame_check_core.labels import Label, is_label, literal_label
 from frame_check_core.tracker import Tracker
 
 
@@ -79,7 +79,7 @@ class Evaluation(IndexNames):
             The created frame's columns, or None if they can't be determined.
         """
         function = PD.get_method(function_name)
-        if function is None:
+        if function is None or function_name in self._patched:
             return None
         # Errors are reported once, however many times the call is run
         report = id(call) not in self._evaluated_calls
@@ -129,7 +129,7 @@ class Evaluation(IndexNames):
             The (original, updated, returned) frames, or None if the method
             has no registered handler.
         """
-        if method_name not in DF.func_registry:
+        if method_name not in DF.func_registry or method_name in self._patched:
             return None
         method = DF(columns).get_method(method_name)
         if method is None:
@@ -713,6 +713,43 @@ class Evaluation(IndexNames):
             return None
         return tuple(labels)
 
+    def _apply_nested_inplace(self, call: ast.Call) -> None:
+        """
+        Apply an in-place method call inside an expression, or that may not
+        run (`c and df.insert(0, "a", 1)`, `[df.insert(...) for ...]`).
+
+        It may run any number of times: the frame keeps the columns it had.
+        """
+        match call.func:
+            case ast.Attribute(value=ast.Name(id=name), attr=method) if (
+                name in self.dfs and id(call) not in self._applied_inplace
+            ):
+                pass
+            case _:
+                return
+        if method == "__setitem__":
+            self._applied_inplace.add(id(call))
+            label = get_result(call.args[0], self.definitions) if call.args else None
+            self._add_columns(name, [label] if is_label(label) else None)
+            return
+        if method != "insert" and not any(
+            kw.arg is None
+            or (
+                kw.arg == "inplace"
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+            )
+            for kw in call.keywords
+        ):
+            return
+        self._applied_inplace.add(id(call))
+        tracker = self.dfs[name]
+        result = self._call_method(name, tracker.columns, call, method)
+        if result is None:
+            return
+        updated = result[1]
+        self._add_columns(name, None if updated is None else updated.columns)
+        self._mark_named(self._named_index, name)
+
     def _melt_var_name_from_columns(self, call: ast.Call, offset: int) -> bool:
         """
         Whether `melt` takes its variable column name from the columns axis.
@@ -755,6 +792,8 @@ class Evaluation(IndexNames):
 
         if method_name == "pipe" and self._helpers:
             return False
+        if method_name in DF.func_registry:
+            self._applied_inplace.add(id(call))
         if (grouped := self._eval_grouped(call)) is not None:
             # A GroupBy, or an aggregation (only frames are bound)
             if target is not None:

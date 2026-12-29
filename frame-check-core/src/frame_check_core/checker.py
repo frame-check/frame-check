@@ -35,8 +35,13 @@ from typing import Self
 
 from frame_check_core import diagnostic
 from frame_check_core.analysis.dynamic_attributes import _dynamic_attributes
+from frame_check_core.analysis.escapes import indirect_writes, module_functions
 from frame_check_core.analysis.reads import Reads
-from frame_check_core.analysis.syntax import _collect_bound_names, _root_name
+from frame_check_core.analysis.syntax import (
+    _binding_counts,
+    _collect_bound_names,
+    _root_name,
+)
 
 # Ensure pandas and dataframe handlers are registered
 from frame_check_core.handlers import pandas as _pandas  # noqa: F401
@@ -150,6 +155,9 @@ class Checker(Reads):
         self._module = node
         self._module_name_sets = None
         self._dynamic_attributes = cache(partial(_dynamic_attributes, node))
+        self._indirect_writes = cache(partial(indirect_writes, node))
+        self._module_functions = cache(partial(module_functions, node))
+        self._module_bound = cache(lambda: _binding_counts(node)[0].keys())
         self._scopes, self._uses = [(node, None)], {}
         self.generic_visit(node)
 
@@ -160,7 +168,7 @@ class Checker(Reads):
         Names assigned in its body are its attributes: outside, they keep
         what they held.
         """
-        self._functions.pop(node.name, None)
+        self._rebind(node.name)
         attributes: set[str] = set()
         declared: set[str] = set()
         _collect_bound_names(node.body, attributes, declared)
@@ -185,11 +193,16 @@ class Checker(Reads):
             node: The import AST node.
         """
         for alias in node.names:
-            if alias.name == "pandas":
+            name = alias.asname or alias.name.partition(".")[0]
+            is_pandas = alias.name == "pandas" or (
+                alias.asname is None and alias.name.startswith("pandas.")
+            )
+            if not (is_pandas and name in self.pandas_aliases):
+                self._rebind(name)
+            if is_pandas:
                 # import pandas or import pandas as pd
-                self.pandas_aliases.add(alias.asname or alias.name)
-            self._bound.add(alias.asname or alias.name.partition(".")[0])
-            self._functions.pop(alias.asname or alias.name.partition(".")[0], None)
+                self.pandas_aliases.add(name)
+            self._imported[name] = alias.name
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -204,8 +217,8 @@ class Checker(Reads):
         """
         for alias in node.names:
             local_name = alias.asname or alias.name
-            self._bound.add(local_name)
-            self._functions.pop(local_name, None)
+            self._rebind(local_name)
+            self._imported[local_name] = node.module or "."
             if node.module == "pandas" and alias.name != "*":
                 self.pandas_names[local_name] = alias.name
         self.generic_visit(node)
@@ -216,12 +229,18 @@ class Checker(Reads):
 
         Calls not already handled as a statement or assignment, such as
         `return df.drop(columns="X")` or `print(df.sort_values("X"))`, are
-        evaluated so errors in their arguments are reported. Their in-place
-        effects are not applied, which keeps the frame a superset.
+        evaluated so errors in their arguments are reported. Columns they
+        may add in place are added.
 
         Args:
             node: The call AST node.
         """
+        self._visit_call(node)
+        self._apply_nested_inplace(node)
+        self._escape_arguments(node)
+
+    def _visit_call(self, node: ast.Call) -> None:
+        """Check a call and its arguments; see `visit_Call`."""
         if self._helpers and (
             isinstance(node.func, ast.Name)
             and node.func.id in self._helpers

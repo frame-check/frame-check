@@ -66,7 +66,7 @@ df = pd.DataFrame({"a": [1]})
 with CM() as df:
     print(df["b"])
 
-### def rebinding [known failure]
+### def rebinding
 df = pd.DataFrame({"a": [1]})
 def df():
     return 1
@@ -87,7 +87,7 @@ df = pd.DataFrame({"a": [1]})
 df["b"]: pd.Series = 1
 print(df["b"])
 
-### function global rebinding before frame [known failure]
+### function global rebinding before frame
 def load():
     global df
     df = pd.DataFrame({"b": [1]})
@@ -95,20 +95,20 @@ df = pd.DataFrame({"a": [1]})
 load()
 print(df["b"])
 
-### unknown function mutates [known failure]
+### unknown function mutates
 import operator
 df = pd.DataFrame({"a": [1]})
 operator.setitem(df, "b", 1)
 print(df["b"])
 
-### frames in list loop mutates [known failure]
+### frames in list loop mutates
 df1 = pd.DataFrame({"a": [1]})
 df2 = pd.DataFrame({"a": [1]})
 for d in [df1, df2]:
     d["year"] = 2020
 print(df1["year"])
 
-### frames in list var loop mutates [known failure]
+### frames in list var loop mutates
 df1 = pd.DataFrame({"a": [1]})
 df2 = pd.DataFrame({"a": [1]})
 frames = [df1, df2]
@@ -116,13 +116,13 @@ for d in frames:
     d["year"] = 2020
 print(df1["year"])
 
-### frames in dict mutate [known failure]
+### frames in dict mutate
 df1 = pd.DataFrame({"a": [1]})
 d = {"x": df1}
 d["x"]["b"] = 1
 print(df1["b"])
 
-### frames in attr mutate [known failure]
+### frames in attr mutate
 class O: pass
 o = O()
 df1 = pd.DataFrame({"a": [1]})
@@ -130,39 +130,39 @@ o.df = df1
 o.df["b"] = 1
 print(df1["b"])
 
-### frames enumerate [known failure]
+### frames enumerate
 df1 = pd.DataFrame({"a": [1]})
 for i, d in enumerate([df1]):
     d["b"] = i
 print(df1["b"])
 
-### frames zip [known failure]
+### frames zip
 df1 = pd.DataFrame({"a": [1]})
 for n, d in zip(["x"], [df1]):
     d["b"] = n
 print(df1["b"])
 
-### multi target cols [known failure]
+### multi target cols
 df = pd.DataFrame({"a": [1]})
 df["b"] = df["c"] = 0
 print(df["b"], df["c"])
 
-### multi target mixed [known failure]
+### multi target mixed
 df = pd.DataFrame({"a": [1]})
 x = df["b"] = 0
 print(df["b"])
 
-### multi target loc mixed [known failure]
+### multi target loc mixed
 df = pd.DataFrame({"a": [1]})
 df.loc[:, "b"] = df["c"] = 0
 print(df["b"], df["c"])
 
-### nested tuple targets [known failure]
+### nested tuple targets
 df = pd.DataFrame({"a": [1]})
 (df["b"], (df["c"], df["d"])) = 1, (2, 3)
 print(df["b"], df["c"], df["d"])
 
-### tuple with loc [known failure]
+### tuple with loc
 df = pd.DataFrame({"a": [1]})
 df.loc[:, "b"], x = 1, 2
 print(df["b"])
@@ -172,23 +172,23 @@ df = pd.DataFrame({"a": [1]})
 _ = df.insert(0, "x", 0)
 print(df["x"])
 
-### insert in lambda [known failure]
+### insert in lambda
 df = pd.DataFrame({"a": [1]})
 f = lambda: df.insert(0, "x", 0)
 f()
 print(df["x"])
 
-### insert boolop [known failure]
+### insert boolop
 df = pd.DataFrame({"a": [1]})
 True and df.insert(0, "x", 0)
 print(df["x"])
 
-### setitem dunder [known failure]
+### setitem dunder
 df = pd.DataFrame({"a": [1]})
 df.__setitem__("b", 1)
 print(df["b"])
 
-### setattr columns [known failure]
+### setattr columns
 df = pd.DataFrame({"a": [1]})
 setattr(df, "columns", ["b"])
 print(df["b"])
@@ -223,7 +223,7 @@ for i in range(6):
     if i == 1: df["b"] = df["a"]
 print(df["f"])
 
-### pd shadow param [known failure]
+### pd shadow param
 class Fake:
     def DataFrame(self, x): return {"z": 1}
 def f(pd):
@@ -231,7 +231,7 @@ def f(pd):
     return df["z"]
 f(Fake())
 
-### pd rebinding [known failure]
+### pd rebinding
 class Fake:
     def DataFrame(self, x): return {"z": 1}
 _old = pd
@@ -297,35 +297,35 @@ df = pd.DataFrame({"a": [1.0]})
 df[df["a"].name + "_x"] = 1
 print(df["a_x"])
 
-### dict mutated by alias [known failure]
+### dict mutated by alias
 data = {"a": [1]}
 d2 = data
 d2["b"] = [1]
 df = pd.DataFrame(data)
 print(df["b"])
 
-### dict mutated by closure [known failure]
+### dict mutated by closure
 data = {"a": [1]}
 def add(): data["b"] = [2]
 add()
 df = pd.DataFrame(data)
 print(df["b"])
 
-### records mutated by element alias [known failure]
+### records mutated by element alias
 rows = [{"a": 1}]
 r = rows[0]
 r["b"] = 1
 df = pd.DataFrame(rows)
 print(df["b"])
 
-### records dict alias [known failure]
+### records dict alias
 r = {"a": 1}
 rows = [r]
 r["b"] = 1
 df = pd.DataFrame(rows)
 print(df["b"])
 
-### records element mutated by function [known failure]
+### records element mutated by function
 def fill(rows):
     for r in rows: r["b"] = 1
 rows = [{"a": 1}]
@@ -649,20 +649,20 @@ frames = (b, a)
 a, b = frames
 print(a["b"])
 
-### ifexp alias [known failure]
+### ifexp alias
 a = pd.DataFrame({"a": [1]})
 b = pd.DataFrame({"b": [1]})
 c = a if len(a) else b
 c["z"] = 1
 print(a["z"])
 
-### boolop alias [known failure]
+### boolop alias
 a = pd.DataFrame({"a": [1]})
 c = None or a
 c["z"] = 1
 print(a["z"])
 
-### named expr alias [known failure]
+### named expr alias
 a = pd.DataFrame({"a": [1]})
 (c := a)["z"] = 1
 print(a["z"])
@@ -674,20 +674,20 @@ c = ident(a)
 c["z"] = 1
 print(a["z"])
 
-### lambda alias [known failure]
+### lambda alias
 ident = lambda x: x
 a = pd.DataFrame({"a": [1]})
 c = ident(a)
 c["z"] = 1
 print(a["z"])
 
-### list index alias [known failure]
+### list index alias
 a = pd.DataFrame({"a": [1]})
 c = [a][0]
 c["z"] = 1
 print(a["z"])
 
-### list store later mutate [known failure]
+### list store later mutate
 frames = []
 a = pd.DataFrame({"a": [1]})
 frames.append(a)
@@ -707,7 +707,7 @@ a = pd.DataFrame({"a": [1]})
 a.pipe(addz)
 print(a["z"])
 
-### map mutates [known failure]
+### map mutates
 a = pd.DataFrame({"a": [1]})
 def addz(d):
     d["z"] = 1
@@ -727,7 +727,7 @@ a = pd.DataFrame({"a": [1]})
 addz(a)
 print(a["z"])
 
-### method mutates [known failure]
+### method mutates
 class P:
     def addz(self, d):
         d["z"] = 1
@@ -770,7 +770,7 @@ b = pd.DataFrame({"a": [1]})
 addz(a, b)
 print(a["z"])
 
-### helper list arg mutates [known failure]
+### helper list arg mutates
 def addz(ds):
     for d in ds: d["z"] = 1
 a = pd.DataFrame({"a": [1]})
@@ -785,7 +785,7 @@ a = pd.DataFrame({"a": [1]})
 addz(d=a)
 print(a["z"])
 
-### helper unpack args mutates [known failure]
+### helper unpack args mutates
 def addz(d, v):
     d["z"] = v
 a = pd.DataFrame({"a": [1]})
@@ -793,7 +793,7 @@ args = (a, 1)
 addz(*args)
 print(a["z"])
 
-### async helper mutates [known failure]
+### async helper mutates
 import asyncio
 async def addz(d):
     d["z"] = 1
@@ -803,7 +803,7 @@ async def main():
     print(a["z"])
 asyncio.run(main())
 
-### generator helper mutates [known failure]
+### generator helper mutates
 def addz(d):
     d["z"] = 1
     yield d
@@ -834,7 +834,7 @@ def main():
     return b["z"]
 main()
 
-### pipe removal del [known failure]
+### pipe removal del
 def delb(d):
     del d["b"]
     return d
@@ -842,14 +842,14 @@ a = pd.DataFrame({"a": [1], "b": [2]})
 c = a.pipe(delb)
 print(a["b"], c["a"])
 
-### pipe result alias add [known failure]
+### pipe result alias add
 def ident(d): return d
 a = pd.DataFrame({"a": [1], "b": [2]})
 c = a.pipe(ident)
 del c["b"]
 print(a["b"])
 
-### pipe result rename inplace [known failure]
+### pipe result rename inplace
 def ident(d): return d
 a = pd.DataFrame({"a": [1], "b": [2]})
 c = a.pipe(ident)
@@ -1121,7 +1121,7 @@ df = pd.DataFrame({"a": [1.0]})
 df.eval("b = a * 2", inplace=True)
 print(df["b"])
 
-### pd.eval target [known failure]
+### pd.eval target
 df = pd.DataFrame({"a": [1.0]})
 pd.eval("b = df.a * 2", target=df, inplace=True)
 print(df["b"])
@@ -1159,7 +1159,7 @@ print(df._mgr, df.__class__, df._metadata)
 df = pd.DataFrame({"a": [1.0]})
 if hasattr(df, "zz"): print(df.zz)
 
-### hidden setattr var [known failure]
+### hidden setattr var
 df = pd.DataFrame({"a": [1.0]})
 n = "zz"
 setattr(df, n, 1)
@@ -1173,7 +1173,7 @@ df = pd.DataFrame({"a": [1]})
 df = My(df)
 print(df.total)
 
-### __class__ assignment [known failure]
+### __class__ assignment
 class My(pd.DataFrame):
     @property
     def total(self): return 1
@@ -1209,7 +1209,7 @@ try:
 except KeyError as df:
     print(df.args)
 
-### import rebinding [known failure]
+### import rebinding
 df = pd.DataFrame({"a": [1]})
 import os.path as df
 print(df.sep)
@@ -1221,7 +1221,7 @@ def mk(): return {"q": 1}
 df = mk()
 print(df["q"])
 
-### del rebind in branch [known failure]
+### del rebind in branch
 df = pd.DataFrame({"a": [1]})
 del df
 from os import environ as df
@@ -1272,12 +1272,12 @@ def f():
 f()
 print(df["c"])
 
-### exec [known failure]
+### exec
 df = pd.DataFrame({"a": [1]})
 exec("df['z'] = 1")
 print(df["z"])
 
-### globals [known failure]
+### globals
 df = pd.DataFrame({"a": [1]})
 globals()["df"] = pd.DataFrame({"z": [1]})
 print(df["z"])
@@ -1320,7 +1320,7 @@ df = pd.DataFrame({"a": [1]})
 f = lambda df=pd.DataFrame({"b": [1]}): df["b"]
 f()
 
-### generator deferred [known failure]
+### generator deferred
 df = pd.DataFrame({"a": [1]})
 g = (df["b"] for _ in [1])
 df["b"] = 1
@@ -2149,7 +2149,7 @@ df = pd.DataFrame({"a": [1]})
 def f(): return df["zz"]
 f()
 
-### func mutating via closure list [known failure]
+### func mutating via closure list
 df = pd.DataFrame({"a": [1]})
 jobs = []
 jobs.append(df)
@@ -2158,7 +2158,7 @@ def work():
 work()
 print(df["z"])
 
-### class storing then mutate [known failure]
+### class storing then mutate
 class Model:
     def __init__(self, data): self.data = data
     def prep(self): self.data["z"] = 1
@@ -2167,33 +2167,33 @@ m = Model(df)
 m.prep()
 print(df["z"])
 
-### external function mutate via module [known failure]
+### external function mutate via module
 import types
 utils = types.SimpleNamespace(add=lambda d: d.insert(0, "z", 1))
 df = pd.DataFrame({"a": [1]})
 utils.add(df)
 print(df["z"])
 
-### dict of frames loop items [known failure]
+### dict of frames loop items
 a = pd.DataFrame({"a": [1]}); b = pd.DataFrame({"a": [1]})
 frames = {"x": a, "y": b}
 for name, d in frames.items():
     d["src"] = name
 print(pd.concat([a, b])["src"])
 
-### loop clean columns inplace [known failure]
+### loop clean columns inplace
 a = pd.DataFrame({"A ": [1]}); b = pd.DataFrame({"B ": [1]})
 for d in (a, b):
     d.columns = d.columns.str.strip()
 print(a["A"])
 
-### loop rename inplace [known failure]
+### loop rename inplace
 a = pd.DataFrame({"A": [1]}); b = pd.DataFrame({"A": [1]})
 for d in [a, b]:
     d.rename(columns={"A": "x"}, inplace=True)
 print(a["x"])
 
-### multi assign zero [known failure]
+### multi assign zero
 df = pd.DataFrame({"a": [1]})
 df["x"] = df["y"] = 0
 df["z"] = df["x"] + df["y"]
@@ -2307,13 +2307,13 @@ def head(d): return pd.DataFrame({"z": [1]})
 df = pd.DataFrame({"a": [1]})
 print(head(df)["z"])
 
-### func shadows pandas imported name [known failure]
+### func shadows pandas imported name
 from pandas import concat
 def concat(xs): return pd.DataFrame({"z": [1]})
 df = pd.DataFrame({"a": [1]})
 print(concat([df])["z"])
 
-### monkeypatched method [known failure]
+### monkeypatched method
 _o = pd.DataFrame.head
 pd.DataFrame.head = lambda s: pd.DataFrame({"z": [1]})
 df = pd.DataFrame({"a": [1]})
@@ -2603,13 +2603,13 @@ print(df.loc["x", ["p"]])
 df = pd.DataFrame({"k": ["x", "x"], "j": ["p", "q"], "a": [1, 2]}).groupby(["k", "j"]).sum()
 print(df.loc["x", ["p"]])
 
-### call store [known failure]
+### call store
 def f(d): return d
 df = pd.DataFrame({"a": [1]})
 f(df)["z"] = 1
 print(df["z"])
 
-### copy store [known failure]
+### copy store
 df = pd.DataFrame({"a": [1]})
 df.copy()["z"] = 1
 
@@ -2669,7 +2669,7 @@ import hv2
 df = pd.DataFrame({"a": [1]})
 df.hvplot()
 
-### hvplot style sub-attr [known failure]
+### hvplot style sub-attr
 exec("import pandas as p\nclass Q:\n  line=1\np.DataFrame.hvp2 = property(lambda s: Q)", {}) if False else None
 import types as t
 exec("import pandas as p", {})

@@ -19,6 +19,7 @@ from frame_check_core.analysis.syntax import (
     _not,
     _operands,
     _references_name,
+    _root_name,
 )
 from frame_check_core.extractors import extract, extract_single_column_ref
 from frame_check_core.handlers.models import (
@@ -27,6 +28,7 @@ from frame_check_core.handlers.models import (
     FrameValue,
     Pending,
     Result,
+    Truth,
     Unknown,
     get_result,
 )
@@ -34,27 +36,44 @@ from frame_check_core.labels import is_label, literal_label
 from frame_check_core.tracker import Tracker
 
 
+def _with_value(target: ast.Subscript, value: ast.expr) -> ast.Subscript:
+    """The target `value[key]`, for `target` with the key `key`."""
+    return ast.copy_location(ast.Subscript(value, target.slice, target.ctx), target)
+
+
 class Assignment(Flow):
     """Apply assignments and deletions to the tracked frames."""
 
-    def _apply_unpacked_column_assignment(self, target: ast.Tuple | ast.List) -> None:
+    def _store(self, target: ast.expr) -> None:
         """
-        Add the columns written by `df["a"], df["b"] = ...`.
+        Add the columns written by storing any value in `target`: `df["a"]`,
+        `df.loc[:, "a"]`, `df["a"], (df["b"], x)`, `f(df)["a"]`, ...
 
-        The targets are writes, so they're excluded from read validation.
+        Names are bound by the caller.
         """
-        for element in target.elts:
-            if isinstance(element, ast.Starred):
-                element = element.value
-            ref = extract_single_column_ref(element)
-            if ref is None:
-                continue
-            tracker = self.dfs.get(ref.df_name)
-            if tracker is None:
-                continue
-            for column in ref.col_names:
-                tracker.try_add(column)
-            self._skip_subscripts.add(id(ref.node))
+        match target:
+            case ast.Tuple(elts=elts) | ast.List(elts=elts):
+                for element in elts:
+                    self._store(element)
+            case ast.Starred(value=value):
+                self._store(value)
+            case ast.Attribute(value=ast.Name(id=name), attr="columns" | "__class__"):
+                self._untrack(name)
+            case ast.Subscript(value=ast.NamedExpr(target=name)):
+                # (df2 := df)["a"] = 1
+                self._store(_with_value(target, name))
+            case ast.Subscript(value=ast.Call() as call):
+                # f(df)["a"] = 1, for a helper returning its argument
+                if (source := self._call_alias.get(id(call))) is not None:
+                    name = ast.Name(source, ast.Load())
+                    self._store(_with_value(target, name))
+            case ast.Subscript() if _indexer_target(target):
+                self._apply_indexer_assignment(target)
+            case ast.Subscript(value=ast.Name(id=name)) if name in self.dfs:
+                if (ref := extract_single_column_ref(target)) is not None:
+                    self._add_columns(name, ref.col_names)
+                else:
+                    self._apply_dynamic_column_assignment(target)
 
     def _apply_dynamic_column_assignment(self, target: ast.expr) -> None:
         """
@@ -238,7 +257,9 @@ class Assignment(Flow):
         become unknown.
         """
         mark = len(self._walrus_bound)
+        self._defer(node.value)
         self._visit_assign(node)
+        self._escape_assigned(node)
         if len(self._walrus_bound) > mark and not all(
             isinstance(target, ast.Name) for target in node.targets
         ):
@@ -246,6 +267,36 @@ class Assignment(Flow):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id in rebound:
                     self._forget(target.id)
+
+    def _escape_assigned(self, node: ast.Assign) -> None:
+        """
+        The assigned objects may change through the targets: `o.df = df`,
+        `frames = [df, df2]`, `best = df if c else df2`.
+
+        Not `df2 = df`: they are aliases then.
+        """
+        value = node.value
+        if isinstance(value, ast.Name):
+            if all(
+                isinstance(target, ast.Name) or _root_name(target) in self.dfs
+                for target in node.targets
+            ):
+                return
+        elif isinstance(value, (ast.Tuple, ast.List)) and all(
+            isinstance(target, (ast.Tuple, ast.List)) for target in node.targets
+        ):
+            # x, y = df, df2: aliases (see _bind_unpacked)
+            for element in value.elts:
+                if not isinstance(element, ast.Name):
+                    self._escape(element)
+            return
+        elif isinstance(value, ast.IfExp) and any(
+            isinstance(target, ast.Name) and _may_be_itself(value, target.id)
+            for target in node.targets
+        ):
+            # df = df if c else df.dropna()
+            return
+        self._escape(value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         """
@@ -298,13 +349,29 @@ class Assignment(Flow):
             if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
                 return self._assign_column(node)
 
+        for target in node.targets:
+            match target:
+                case ast.Attribute(value=ast.Attribute(attr="DataFrame"), attr=name):
+                    # pd.DataFrame.head = ...
+                    self._patched.add(name)
+                case ast.Attribute(value=ast.Name(id=module), attr=name) if (
+                    module in self.pandas_aliases
+                ):
+                    self._patched.add(name)
+                case ast.Attribute(value=ast.Name(id=frame), attr="__class__"):
+                    self._untrack(frame)
+
         # df.index = ..., df.index.name = ...: the index may now be named
         for target in node.targets:
-            if (name := _index_attribute_root(target)) is not None:
-                self._mark_named(self._named_index, name)
+            if (root := _index_attribute_root(target)) is not None:
+                self._mark_named(self._named_index, root)
             # df.columns.name = ...: melt names its variable column after it
-            if (name := _columns_axis_root(target)) is not None:
-                self._mark_named(self._named_columns, name)
+            if (root := _columns_axis_root(target)) is not None:
+                self._mark_named(self._named_columns, root)
+
+        if len(node.targets) > 1:
+            self._assign_targets(node)
+            return
 
         # Label-based indexer assignment: df.loc[rows, "col"] = v, df.at[i, "col"] = v
         if indexer_targets := [t for t in node.targets if _indexer_target(t)]:
@@ -321,33 +388,46 @@ class Assignment(Flow):
                 self._apply_columns_assignment(target, node.value)
             return
 
-        # a = b = value: bind `a`, then make `b` the same object
-        if len(node.targets) > 1 and all(
-            isinstance(target, ast.Name) for target in node.targets
-        ):
-            first, *rest = node.targets
-            single = ast.Assign(targets=[first], value=node.value)
-            self._visit_assign(ast.copy_location(single, node))
-            for target in rest:
-                assert isinstance(target, ast.Name) and isinstance(first, ast.Name)
-                self.visit(target)
-                self._bind_alias(target.id, first.id)
+        # Unpacking into columns or names: df["a"], df2 = 1, df
+        if isinstance(node.targets[0], (ast.Tuple, ast.List)):
+            self.visit(node.value)
+            self._assign_unpacked(node.targets[0], node.value)
             return
 
-        # Unpacking into columns: df["a"], df["b"] = ...
-        if len(node.targets) == 1 and isinstance(
-            node.targets[0], (ast.Tuple, ast.List)
-        ):
-            self._apply_unpacked_column_assignment(node.targets[0])
-            # ... or names: df, df2 = df2, df
-            self._bind_unpacked(node.targets[0], node.value)
-            return self.generic_visit(node)
-
-        # Handle column assignments: df['col'] = expr or df[['a', 'b']] = expr
-        if len(node.targets) != 1:
-            return self.generic_visit(node)
-
         self._assign_column(node)
+
+    def _assign_unpacked(self, target: ast.Tuple | ast.List, value: ast.expr) -> None:
+        """Assign `value`, already visited, to an unpacking target."""
+        self._bind_unpacked(target, value)
+        self.visit(target)
+        self._store(target)
+
+    def _assign_targets(self, node: ast.Assign) -> None:
+        """
+        `a = b = value`, `df["x"] = df["y"] = 0`: every target gets the same
+        object, evaluated once.
+        """
+        names = [target for target in node.targets if isinstance(target, ast.Name)]
+        if names:
+            # Bind the first name, then make the others the same object
+            single = ast.Assign(targets=[names[0]], value=node.value)
+            self._visit_assign(ast.copy_location(single, node))
+            for name in names[1:]:
+                self.visit(name)
+                self._bind_alias(name.id, names[0].id)
+        else:
+            self.visit(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                continue
+            if isinstance(target, (ast.Tuple, ast.List)):
+                self._assign_unpacked(target, node.value)
+                continue
+            self.visit(target)
+            if _columns_target(target):
+                self._apply_columns_assignment(target, node.value)
+            else:
+                self._store(target)
 
     def _assign_column(self, node: ast.Assign) -> None:
         """Track a single column target or fall back to ordinary traversal."""
@@ -368,7 +448,7 @@ class Assignment(Flow):
         target_ref = extract_single_column_ref(target)
         if target_ref is None:
             self.generic_visit(node)
-            self._apply_dynamic_column_assignment(node.targets[0])
+            self._store(target)
             return
 
         if target_ref.df_name not in self.dfs:
@@ -454,7 +534,19 @@ class Assignment(Flow):
         """Handle `name = value`, and note whether the value is a frame."""
         name = target.id
         is_frame = self._is_frame(value)
-        self._bind_value(target, value)
+        if isinstance(value, ast.Constant) and value.value is None:
+            # try: import pandas as pd / except ImportError: pd = None
+            aliases, names = set(self.pandas_aliases), dict(self.pandas_names)
+            self._bind_value(target, value)
+            self.pandas_aliases, self.pandas_names = aliases, names
+        else:
+            self._bind_value(target, value)
+        if name in self.dfs:
+            if name in self._declared and len(self._scopes) == 1:
+                # A function declares it global, and may rebind it
+                self._untrack(name)
+            elif name in self._function_writes:
+                self._add_columns(name, self._function_writes[name])
         if isinstance(value, ast.Name):
             # See _bind_alias
             return
@@ -491,6 +583,16 @@ class Assignment(Flow):
         else:
             definition = get_result(value, self.definitions)
             self.visit(value)
+            if definition is Unknown and (truth := self._decide(value)) is not None:
+                # has_a = "a" in df.columns
+                definition = Truth(truth)
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(self.definitions.get(_root_name(value) or ""), list)
+                and self._indirect_writes().any
+            ):
+                # row = rows[0]; row["a"] = 1
+                self._forget_mutated(value)
         self.visit(target)
 
         # An alias: df2 = df is the same object as df

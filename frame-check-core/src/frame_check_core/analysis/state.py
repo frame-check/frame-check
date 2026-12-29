@@ -1,11 +1,12 @@
 """What the checker knows while it walks the code, and the walk itself."""
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from frame_check_core import diagnostic
+from frame_check_core.analysis.escapes import IndirectWrites, held_values
 from frame_check_core.analysis.name_uses import _NameUses, _scan_names
 from frame_check_core.analysis.syntax import _binding_counts
 from frame_check_core.attributes import may_be_column
@@ -150,6 +151,25 @@ class State(ast.NodeVisitor):
         self._withs: list[_Exits] = []
         # Names assigned so far in the current scope
         self._assigned: set[str] = set()
+        # What the module does to objects reached indirectly, the names of
+        # its functions and all the names bound in it. Shared with helper
+        # scopes, and computed when first needed.
+        self._indirect_writes: Callable[[], IndirectWrites] = lambda: IndirectWrites(
+            None, True
+        )
+        self._module_functions: Callable[[], set[str]] = set
+        self._module_bound: Callable[[], Container[str]] = set
+        # Columns that the functions defined so far may add to a frame of an
+        # enclosing scope, by its name there (None for unknown columns)
+        self._function_writes: dict[str, set[Label] | None] = {}
+        # The modules that imported names come from
+        self._imported: dict[str, str] = {}
+        # Methods of DataFrame, and pandas functions, replaced by the code
+        self._patched: set[str] = set()
+        # Lambdas and generators whose code runs later, by node id
+        self._deferred: set[int] = set()
+        # In-place calls whose effects on the frame were applied
+        self._applied_inplace: set[int] = set()
         # For each enclosing try body: the names it mentions, and the states
         # they reached so far, which its handlers may start from (see
         # visit_Try)
@@ -275,6 +295,7 @@ class State(ast.NodeVisitor):
             # directly, preserving the mutation check in visit_Attribute.
             if isinstance(node.func, ast.Attribute):
                 self._forget_mutated(node.func.value)
+                self._skip_accessor(node.func)
                 visit(node.func.value)
             else:
                 visit(node.func)
@@ -304,6 +325,14 @@ class State(ast.NodeVisitor):
                         visit(item)
             elif isinstance(value, ast.AST):
                 visit(value)
+
+    def _skip_accessor(self, node: ast.Attribute) -> None:
+        """
+        Don't check `df.geo` in `df.geo.area` as a column: a Series has no
+        attribute `area`, so `geo` is an accessor registered elsewhere.
+        """
+        if isinstance(node.value, ast.Attribute) and may_be_column(node.attr):
+            self._skip_subscripts.add(id(node.value))
 
     def _skip_leaf(self, node: ast.AST) -> None:
         """Leaf nodes can't contain column references, so don't descend."""
@@ -384,9 +413,18 @@ class State(ast.NodeVisitor):
         while isinstance(expr, (ast.Attribute, ast.Subscript)):
             expr = expr.value
         if isinstance(expr, ast.Name) and isinstance(
-            self.definitions.get(expr.id), (list, dict, Pending)
+            changed := self.definitions.get(expr.id), (list, dict, Pending)
         ):
             del self.definitions[expr.id]
+            if isinstance(changed, Pending):
+                return
+            # Other names of the same object (`other = rows`), and lists
+            # holding it (`rows = [row]`)
+            for name, value in list(self.definitions.items()):
+                if value is changed or (
+                    isinstance(value, list) and any(v is changed for v in value)
+                ):
+                    del self.definitions[name]
 
     def _may_read_column(self, node: ast.Attribute) -> bool:
         """Whether `<frame>.<name>` may only be the column `name`."""
@@ -400,6 +438,48 @@ class State(ast.NodeVisitor):
         # Its index and columns axis may be named
         self._named_index.add(name)
         self._named_columns.add(name)
+
+    def _rebind(self, name: str) -> None:
+        """
+        Make `name` hold something else: a function, a module, nothing.
+
+        It no longer refers to what it did, like a frame or pandas.
+        """
+        self._bound.add(name)
+        self._assigned.add(name)
+        self.dfs.pop(name, None)
+        self.definitions.pop(name, None)
+        self._functions.pop(name, None)
+        self._imported.pop(name, None)
+        self.pandas_aliases.discard(name)
+        self.pandas_names.pop(name, None)
+
+    def _escape(self, expr: ast.expr) -> None:
+        """
+        Let the objects `expr` evaluates to or holds be changed indirectly.
+
+        `frames = [a, b]`, `self.df = a`, `f(a)`: the code may then reach
+        the frame `a` without its name. It keeps being tracked, with the
+        columns that the module may add to any such frame.
+        """
+        for value in held_values(expr):
+            if not isinstance(value, ast.Name):
+                continue
+            name = value.id
+            if name in self.dfs:
+                self._add_columns(name, self._indirect_writes().labels)
+            elif isinstance(self.definitions.get(name), (list, dict)):
+                if self._indirect_writes().any:
+                    self._forget_mutated(value)
+
+    def _add_columns(self, name: str, labels: Iterable[Label] | None) -> None:
+        """Add columns that the frame `name` may have, or any (None)."""
+        if labels is None:
+            self._untrack(name)
+            return
+        tracker = self.dfs[name]
+        for label in labels:
+            tracker.try_add(label)
 
     def _is_frame_root(self, name: str | None) -> bool:
         """Whether a chain starting at `name` can evaluate to a frame."""
@@ -471,7 +551,14 @@ class State(ast.NodeVisitor):
 
     def _is_known(self, name: str) -> bool:
         """Whether `name` refers to a variable the code binds somewhere."""
-        return name in self.definitions or name in self._bound
+        return (
+            name in self.definitions
+            or name in self._bound
+            # `__builtins__`, `__file__`
+            or name.startswith("__")
+            # A function may run after a name below it is bound
+            or (len(self._scopes) > 1 and name in self._module_bound())
+        )
 
     def _is_pandas_call(self, expr: ast.expr) -> bool:
         """Whether `expr` is a call like `pd.read_csv(...)`."""
