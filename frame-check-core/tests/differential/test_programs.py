@@ -2,15 +2,15 @@
 Random programs on which the checker must agree with pandas.
 
 The programs only depend on the seeds, which avoid the known failures, so
-these tests catch regressions. To look for new differences, use `explore.py`:
-it covers more seeds and the features that are left out here.
+these tests catch regressions. To look for new differences, use `explore.py`,
+which covers more seeds.
 """
 
 from pathlib import Path
 
 import pytest
 from harness import MAX_CELLS, MAX_LINES, PRELUDE, execute
-from programs import Generator, assemble, find_problem, minimize
+from programs import FEATURES, Generator, assemble, find_problem, minimize
 
 BATCH = 50
 
@@ -26,6 +26,10 @@ BATCH = 50
             ("flow,helpers", 0, 300),
             ("unknown", 0, 200),
             ("unknown,flow", 0, 200),
+            ("flow,exits", 0, 100),
+            ("flow,helpers,conditional,maybe", 0, 100),
+            ("flow,index-names", 0, 100),
+            (",".join(FEATURES), 100, 300),
         ]
         for seed in range(first, last, BATCH)
     ],
