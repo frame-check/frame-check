@@ -62,6 +62,18 @@ FRAME = FrameValue(shared=False)
 SHARED_FRAME = FrameValue(shared=True)
 
 
+@dataclass(frozen=True, slots=True)
+class Truth:
+    """
+    A value only known to be true or false, e.g. `"b" in df.columns`.
+
+    Like `LoopLabels`, it isn't a value for handlers: `get_value` resolves
+    the variable to Unknown.
+    """
+
+    value: bool
+
+
 class TupleValue(list):
     """
     A tuple, resolved as a list like lists are (handlers take either), but
@@ -131,6 +143,7 @@ Result = Union[
     ColumnLambda,
     LoopLabels,
     FrameValue,
+    Truth,
     Pending,
     "PD",
     "PDMethod",
@@ -211,7 +224,9 @@ def get_value(
             value = definitions.get(name, Unknown)
             if isinstance(value, Pending):
                 value = value.resolve()
-            return Unknown if isinstance(value, (LoopLabels, FrameValue)) else value
+            if isinstance(value, (LoopLabels, FrameValue, Truth)):
+                return Unknown
+            return value
 
         case ast.JoinedStr(values=values):
             return _format_fstring(values, definitions)

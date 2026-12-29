@@ -7,7 +7,7 @@ from functools import partial
 from typing import Self
 
 from frame_check_core.analysis.axis_names import _INDEX_PRESERVING_METHODS
-from frame_check_core.analysis.evaluation import Evaluation
+from frame_check_core.analysis.conditions import Conditions
 from frame_check_core.analysis.state import _FrameSchema
 from frame_check_core.analysis.syntax import (
     _collect_bound_names,
@@ -116,7 +116,7 @@ def _label_like(value: Result) -> bool:
 _READ_ONLY_FUNCTIONS = frozenset({*dir(builtins), "display", "pprint", "show"})
 
 
-class Functions(Evaluation):
+class Functions(Conditions):
     """Analyse functions, comprehensions and calls of the module's own helpers."""
 
     def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
@@ -207,12 +207,13 @@ class Functions(Evaluation):
         child = self._helper_scope(fn, args, frames, sources)
         for stmt in fn.body:
             child.visit(stmt)
-            if isinstance(stmt, (ast.Return, ast.Raise)):
+            if child._unreachable:
                 break
-        for diag in child.diagnostics:
-            if diag not in self.diagnostics:
-                self.diagnostics.append(diag)
-        exits = _always_exits(fn.body)
+        if self._widening or not (self._unreachable or self._conditional):
+            for diag in child.diagnostics:
+                if diag not in self.diagnostics:
+                    self.diagnostics.append(diag)
+        exits = child._unreachable
         if not exits:
             child._record_exit(None)
         self._apply_effects(child, sources)
@@ -224,10 +225,12 @@ class Functions(Evaluation):
                 self._call_alias[key] = sources[anchor_name[1:]]
             elif len(aliases) > 1:
                 # A subsequent write through the result may change any of
-                # these inputs. Do not retain potentially stale aliases.
+                # these inputs, and the other way around. Do not retain
+                # potentially stale aliases.
                 for anchor in aliases:
                     if anchor is not None:
                         self._untrack(sources[anchor[1:]])
+                result = None
         # Cache only receiver-method chains with no external references.
         # Calls into other helpers may mutate inputs or depend on scope.
         if (
@@ -285,6 +288,8 @@ class Functions(Evaluation):
         child._budget = self._budget
         child._eligible = self._eligible
         child._active = (*self._active, fn)
+        child._caught = self._caught
+        child._widening = self._widening
         child._module = self._module
         child._module_name_sets = self._module_name_sets
         child._frame_functions = self._frame_functions
@@ -379,8 +384,13 @@ class Functions(Evaluation):
         self._returned_aliases.append(alias)
 
     def visit_Return(self, node: ast.Return) -> None:
-        """Record the frame returned, for the function's result."""
+        """Record the frame returned, for the function's result; it ends the body."""
         self.generic_visit(node)
+        if not self._unreachable:
+            self._record_return(node)
+        self._unreachable = True
+
+    def _record_return(self, node: ast.Return) -> None:
         if self._returns is None:
             return
         value = node.value
@@ -610,6 +620,20 @@ class Functions(Evaluation):
             # A frame may be rebound to something else before the code runs
             if k not in local_names and not (deferred and isinstance(v, FrameValue))
         }
+        saved_blocks = (
+            self._try_states,
+            self._loops,
+            self._withs,
+            self._caught,
+            self._unreachable,
+            self._conditional,
+            self._assigned,
+        )
+        if deferred:
+            # The code runs later, outside of the enclosing blocks
+            self._try_states, self._loops, self._withs = [], [], []
+            self._caught = 0
+            self._assigned = set()
         saved_functions = self._functions
         # A function body may run after enclosing functions are rebound, so
         # only those bound once in the whole module (by their definition)
@@ -655,6 +679,15 @@ class Functions(Evaluation):
                 saved_quiet,
                 saved_functions,
             )
+            (
+                self._try_states,
+                self._loops,
+                self._withs,
+                self._caught,
+                self._unreachable,
+                self._conditional,
+                self._assigned,
+            ) = saved_blocks
 
         # Columns the function may add are kept, and removals ignored, so
         # the enclosing frame is a superset of what it may be after a call.

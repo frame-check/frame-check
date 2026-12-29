@@ -3,22 +3,22 @@
 import ast
 
 # Exceptions whose handlers catch an AttributeError
-_ATTRIBUTE_ERROR_CATCHERS = frozenset({"AttributeError", "Exception", "BaseException"})
+_ATTRIBUTE_ERRORS = frozenset({"AttributeError", "Exception", "BaseException"})
+# ... or a KeyError
+KEY_ERRORS = frozenset({"KeyError", "LookupError", "Exception", "BaseException"})
 
 
-def _catches_attribute_error(expr: ast.expr | None) -> bool:
+def catches(expr: ast.expr | None, exceptions: frozenset[str]) -> bool:
     """
-    Whether a handler type or context manager may catch an AttributeError:
+    Whether a handler type or context manager may catch one of `exceptions`:
     `except (AttributeError, KeyError)`, bare `except:`,
     `pytest.raises(AttributeError)`, `suppress(Exception)`.
     """
     if expr is None:
         return True
     return any(
-        (isinstance(child, ast.Name) and child.id in _ATTRIBUTE_ERROR_CATCHERS)
-        or (
-            isinstance(child, ast.Attribute) and child.attr in _ATTRIBUTE_ERROR_CATCHERS
-        )
+        (isinstance(child, ast.Name) and child.id in exceptions)
+        or (isinstance(child, ast.Attribute) and child.attr in exceptions)
         for child in ast.walk(expr)
     )
 
@@ -71,11 +71,11 @@ def _dynamic_attributes(tree: ast.AST) -> set[str]:
                 # pandas_flavor: @register_dataframe_method def method(df): ...
                 names.add(node.name)
             case ast.Try() | ast.TryStar() if any(
-                _catches_attribute_error(h.type) for h in node.handlers
+                catches(h.type, _ATTRIBUTE_ERRORS) for h in node.handlers
             ):
                 names.update(_attribute_names(node.body))
             case ast.With() | ast.AsyncWith() if any(
-                _catches_attribute_error(item.context_expr) for item in node.items
+                catches(item.context_expr, _ATTRIBUTE_ERRORS) for item in node.items
             ):
                 names.update(_attribute_names(node.body))
     return names

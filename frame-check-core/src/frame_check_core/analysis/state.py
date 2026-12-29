@@ -2,7 +2,7 @@
 
 import ast
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from frame_check_core import diagnostic
@@ -56,6 +56,16 @@ def _same_state(a: _State, b: _State) -> bool:
     if len(set(pairs.values())) != len(pairs):
         return False
     return all(value is b[1][name] for name, value in a[1].items())
+
+
+@dataclass(slots=True)
+class _Exits:
+    """States of `names` where a block is left early, e.g. by a `break`."""
+
+    names: set[str]
+    breaks: list[_State] = field(default_factory=list)
+    continues: list[_State] = field(default_factory=list)
+    raises: list[_State] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -125,11 +135,21 @@ class State(ast.NodeVisitor):
         self._bound: set[str] = set()
         # Enclosing-scope frames whose diagnostics are suppressed (see _report)
         self._quiet: set[str] = set()
-        # Depth of enclosing try/with blocks, where a `raise` may be caught
-        # (try handlers, pytest.raises, contextlib.suppress) and continue
-        self._may_be_caught = 0
-        # Depth of enclosing loops (see _visit_loop_body)
-        self._loop_depth = 0
+        # Whether the code being visited certainly never runs: it follows a
+        # `return`, or a condition is certainly false (see Conditions)
+        self._unreachable = False
+        # Whether it may not run in a helper called with these arguments.
+        # Its problems aren't reported: the condition may depend on them.
+        self._conditional = False
+        # Depth of enclosing blocks where a KeyError is caught
+        self._caught = 0
+        # Whether this is a quiet pass over a loop body (see _widen_for_loop)
+        self._widening = False
+        # The enclosing loops and `with` blocks of the current function
+        self._loops: list[_Exits] = []
+        self._withs: list[_Exits] = []
+        # Names assigned so far in the current scope
+        self._assigned: set[str] = set()
         # For each enclosing try body: the names it mentions, and the states
         # they reached so far, which its handlers may start from (see
         # visit_Try)
@@ -210,14 +230,7 @@ class State(ast.NodeVisitor):
         A function body runs later, in its own scope, so its statements
         aren't points of the block.
         """
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            saved, self._try_states = self._try_states, []
-            try:
-                visitor(self, node)
-            finally:
-                self._try_states = saved
-        else:
-            visitor(self, node)
+        visitor(self, node)
         if isinstance(node, ast.stmt):
             for names, states in self._try_states:
                 self._add_try_state(names, states)
@@ -225,8 +238,15 @@ class State(ast.NodeVisitor):
     def _add_try_state(self, names: set[str], states: list[_State]) -> None:
         """
         Append a copy of the current state of `names`, unless unchanged.
+        """
+        state = self._copy_state(names)
+        if not states or not _same_state(states[-1], state):
+            states.append(state)
 
-        Aliases (names sharing a tracker) share the copy.
+    def _copy_state(self, names: set[str]) -> _State:
+        """
+        A copy of the current state of `names`, which later changes don't
+        affect. Aliases (names sharing a tracker) share the copy.
         """
         trackers, values, named, named_columns = self._save_state(names)
         copies: dict[int, Tracker[Strict] | Tracker[Relaxed]] = {}
@@ -235,9 +255,7 @@ class State(ast.NodeVisitor):
                 if (copy := copies.get(id(tracker))) is None:
                     copy = copies[id(tracker)] = tracker.copy()
                 trackers[name] = copy
-        state: _State = (trackers, values, named, named_columns)
-        if not states or not _same_state(states[-1], state):
-            states.append(state)
+        return trackers, values, named, named_columns
 
     def generic_visit(self, node: ast.AST) -> None:
         """
@@ -423,16 +441,33 @@ class State(ast.NodeVisitor):
                 return self._is_frame_annotation(inner)
         return False
 
-    def _report(self, frame_name: str | None, diag: diagnostic.Diagnostic) -> None:
+    def _report(
+        self,
+        frame_name: str | None,
+        diag: diagnostic.Diagnostic,
+        *,
+        attribute: bool = False,
+    ) -> None:
         """
         Record a diagnostic about the frame named `frame_name`.
 
         Frames from an enclosing scope seen inside a function body are quiet:
         the function may run after the frame changed, so their state there
-        is uncertain.
+        is uncertain. So is code that never runs, or where the KeyError is
+        caught (`attribute` reads raise AttributeError instead).
         """
-        if frame_name not in self._quiet:
+        if self._widening:
+            # Only counted (see _widen_for_loop)
             self.diagnostics.append(diag)
+            return
+        if (
+            frame_name in self._quiet
+            or self._unreachable
+            or self._conditional
+            or (self._caught and not attribute)
+        ):
+            return
+        self.diagnostics.append(diag)
 
     def _is_known(self, name: str) -> bool:
         """Whether `name` refers to a variable the code binds somewhere."""

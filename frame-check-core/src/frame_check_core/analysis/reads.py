@@ -19,6 +19,7 @@ class Reads(Assignment):
         """Record bound names; don't descend into the `ctx` child."""
         if type(node.ctx) is ast.Store:
             self._bound.add(node.id)
+            self._assigned.add(node.id)
             self._functions.pop(node.id, None)
         elif type(node.ctx) is ast.Del:
             self._functions.pop(node.id, None)
@@ -71,6 +72,7 @@ class Reads(Assignment):
                 df_name=label,
                 available_cols=columns,
             ),
+            attribute=True,
         )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:

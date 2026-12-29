@@ -375,7 +375,7 @@ class Assignment(Flow):
             # A known variable without a tracked schema (e.g. a dict, or
             # pd.read_csv() without usecols) has nothing to check
             if not self._is_known(target_ref.df_name):
-                self.diagnostics.append(diagnostic.df_is_not_declared(target_ref.node))
+                self._report(None, diagnostic.df_is_not_declared(target_ref.node))
             return self.generic_visit(node)
 
         tracker = self.dfs[target_ref.df_name]
@@ -401,7 +401,7 @@ class Assignment(Flow):
             if ref.df_name in self.dfs:
                 tracked_refs.append(ref)
             elif not self._is_known(ref.df_name):
-                self.diagnostics.append(diagnostic.df_is_not_declared(ref.node))
+                self._report(None, diagnostic.df_is_not_declared(ref.node))
                 return self.generic_visit(node)
         # Reads on the target frame are checked here and become dependencies;
         # reads on other frames (df["c"] = other["c"]) are checked against

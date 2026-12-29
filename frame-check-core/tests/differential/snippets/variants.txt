@@ -7,7 +7,7 @@ class A:
 df = pd.DataFrame({"a": [1]})
 print(df[c])
 
-### helper mode flag [known failure]
+### helper mode flag
 prices = pd.DataFrame({"price": [1]})
 qty = pd.DataFrame({"qty": [1]})
 def get(df, kind):
@@ -17,7 +17,7 @@ def get(df, kind):
 get(prices, "price")
 get(qty, "qty")
 
-### helper bool flag [known failure]
+### helper bool flag
 def norm(df, drop=False):
     if drop:
         df = df.drop(columns=["tmp"])
@@ -25,7 +25,7 @@ def norm(df, drop=False):
 x = norm(pd.DataFrame({"a": [1]}))
 y = norm(pd.DataFrame({"a": [1], "tmp": [2]}), drop=True)
 
-### helper guard in columns [known failure]
+### helper guard in columns
 def norm(df):
     if "tmp" in df.columns:
         df = df.drop(columns=["tmp"])
@@ -33,7 +33,7 @@ def norm(df):
     return df
 x = norm(pd.DataFrame({"a": [1]}))
 
-### guard in df toplevel [known failure]
+### guard in df toplevel
 df = pd.DataFrame({"a": [1]})
 if "b" in df:
     print(df["b"])
@@ -51,14 +51,14 @@ for c in ["a", "b"]:
         continue
     print(df[c])
 
-### try except Exception [known failure]
+### try except Exception
 df = pd.DataFrame({"a": [1]})
 try:
     x = df["b"]
 except Exception:
     x = None
 
-### with as rebinding [known failure]
+### with as rebinding
 class CM:
     def __enter__(self): return pd.DataFrame({"b": [1]})
     def __exit__(self, *a): return False
@@ -213,7 +213,7 @@ print(df["a"]["x"], df[("a", "x")], df["a", "x"])
 df = pd.DataFrame([[1, 2]], columns=[("a", "x"), ("a", "y")])
 print(df[("a", "x")])
 
-### loop passes chain [known failure]
+### loop passes chain
 df = pd.DataFrame({"a": [1]})
 for i in range(6):
     if i == 5: df["f"] = df["e"]
@@ -347,7 +347,7 @@ for x in todo:
     df = df.rename(columns={"a": "b"})
 print(df["a"])
 
-### loop zero iterations drop [known failure]
+### loop zero iterations drop
 df = pd.DataFrame({"a": [1], "tmp": [1]})
 n = 0
 while n > 0:
@@ -355,14 +355,14 @@ while n > 0:
     n -= 1
 print(df["tmp"])
 
-### loop zero iter const [known failure]
+### loop zero iter const
 c = "a"
 for x in range(0):
     c = "zz"
 df = pd.DataFrame({"a": [1]})
 print(df[c])
 
-### loop continue state [known failure]
+### loop continue state
 df = pd.DataFrame({"a": [1]})
 for i in range(3):
     if i == 1:
@@ -373,7 +373,7 @@ for i in range(3):
         continue
     df = df.drop(columns="b")
 
-### loop break first statement [known failure]
+### loop break first statement
 df = pd.DataFrame({"a": [1]})
 for i in range(3):
     if i == 0:
@@ -381,7 +381,7 @@ for i in range(3):
     df = pd.DataFrame({"z": [1]})
 print(df["a"])
 
-### loop break else [known failure]
+### loop break else
 df = pd.DataFrame({"a": [1]})
 for i in range(3):
     if i == 1:
@@ -390,7 +390,7 @@ else:
     df = pd.DataFrame({"z": [1]})
 print(df["a"])
 
-### while else [known failure]
+### while else
 df = pd.DataFrame({"a": [1]})
 while True:
     break
@@ -1481,7 +1481,7 @@ print(a["j"], b["k"])
 a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
 print((a + b)["j"])
 
-### iadd [known failure]
+### iadd
 a = pd.DataFrame({"k": [1]}); b = pd.DataFrame({"j": [1]})
 a += b
 print(sorted(a.columns), a["j"] if "j" in a.columns else 0)
@@ -1793,7 +1793,7 @@ print(a.reset_index().columns.tolist(), a.reset_index()["id"])
 df = pd.DataFrame(columns=["a"])
 df = df.drop_duplicates(subset=["zz"])
 
-### helper try except keyerror [known failure]
+### helper try except keyerror
 def get(df):
     try:
         return df["z"]
@@ -1801,7 +1801,7 @@ def get(df):
         return None
 get(pd.DataFrame({"a": [1]}))
 
-### helper isinstance branch [known failure]
+### helper isinstance branch
 def f(x):
     if isinstance(x, dict):
         return x["z"]
@@ -1822,7 +1822,7 @@ def f(df, col=None):
     return df[col]
 f(pd.DataFrame({"a": [1]}))
 
-### helper col in columns else [known failure]
+### helper col in columns else
 def f(df, col):
     if col in df.columns:
         return df[col]
@@ -1841,7 +1841,7 @@ def f(df, cols):
     return df[cols]
 f(pd.DataFrame({"a": [1]}), ["a", "b"])
 
-### helper dispatch by name [known failure]
+### helper dispatch by name
 def feat(df, name):
     if name == "x":
         df["x"] = 1
@@ -1853,14 +1853,14 @@ df = feat(df, "x")
 df = feat(df, "y")
 print(df["y"])
 
-### helper dispatch match [known failure]
+### helper dispatch match
 def feat(df, name):
     match name:
         case "x": return df["x"]
         case _: return df["y"]
 feat(pd.DataFrame({"x": [1]}), "x"); feat(pd.DataFrame({"y": [1]}), "y")
 
-### helper early return empty [known failure]
+### helper early return empty
 def f(df):
     if df.empty:
         return df
@@ -1868,7 +1868,7 @@ def f(df):
 f(pd.DataFrame())
 f(pd.DataFrame({"a": [1]}))
 
-### helper early return len [known failure]
+### helper early return len
 def f(df):
     if len(df) == 0:
         return df
@@ -2244,21 +2244,21 @@ for c in ["a", "zz"]:
     if c in df.columns:
         df = df.drop(columns=c)
 
-### guard while [known failure]
+### guard while
 df = pd.DataFrame({"a": [1]})
 while "zz" in df.columns:
     df = df.drop(columns="zz")
 
-### guard assert not [known failure]
+### guard assert not
 df = pd.DataFrame({"a": [1]})
 assert "zz" not in df.columns or df["zz"].any()
 
-### guard walrus [known failure]
+### guard walrus
 df = pd.DataFrame({"a": [1]})
 if has := "zz" in df.columns:
     print(df["zz"])
 
-### guard any [known failure]
+### guard any
 df = pd.DataFrame({"a": [1]})
 x = df["zz"].sum() if hasattr(df, "zz") else 0
 
@@ -2266,12 +2266,12 @@ x = df["zz"].sum() if hasattr(df, "zz") else 0
 df = pd.DataFrame({"a": [1]})
 print([df[c] for c in ["a", "zz"] if c in df])
 
-### guard groupby [known failure]
+### guard groupby
 df = pd.DataFrame({"a": [1]})
 if "k" in df.columns:
     df = df.groupby("k").sum()
 
-### func guard raises [known failure]
+### func guard raises
 def f(df):
     if "zz" not in df.columns:
         raise ValueError
@@ -2388,11 +2388,11 @@ print(df.loc[lambda d: d["a"] > 1, "a"], df[lambda d: d["a"] > 1])
 df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
 print(df.loc[("x", 1)], df.loc[("x",), "a"], df.loc[["x"], "a"] )
 
-### loc multi list row [known failure]
+### loc multi list row
 df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
 print(df.loc["x", [1]] if False else df.loc[("x", [1]), :])
 
-### loc list pair multiindex [known failure]
+### loc list pair multiindex
 df = pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([("x", 1), ("x", 2)]))
 print(df.loc[["x"], [1]] if False else 0)
 
