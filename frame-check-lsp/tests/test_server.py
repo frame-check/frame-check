@@ -24,13 +24,23 @@ class Editor:
         def _(params: types.PublishDiagnosticsParams) -> None:
             self.published.put_nowait(list(params.diagnostics))
 
-    async def open(self, source: str) -> list[types.Diagnostic]:
+    async def open(self, source: str, uri: str = URI) -> list[types.Diagnostic]:
         self.client.text_document_did_open(
             types.DidOpenTextDocumentParams(
-                types.TextDocumentItem(URI, "python", self.version, source)
+                types.TextDocumentItem(uri, "python", self.version, source)
             )
         )
         return await asyncio.wait_for(self.published.get(), 20)
+
+    async def hover_df(self, uri: str = URI) -> str | None:
+        """Hover over the df assignment on the second line of FRAME."""
+        result = await self.client.text_document_hover_async(
+            types.HoverParams(types.TextDocumentIdentifier(uri), types.Position(1, 1))
+        )
+        if result is None:
+            return None
+        assert isinstance(result.contents, types.MarkupContent)
+        return result.contents.value
 
     async def change(self, source: str) -> list[types.Diagnostic]:
         self.version += 1
@@ -122,6 +132,30 @@ def test_diagnostics_follow_the_document():
 def test_ignore_comments():
     source = FRAME + 'df["Amuont"]  # frame-check: ignore\n'
     assert drive(lambda editor: editor.open(source)) == []
+
+
+def test_hover_uses_the_requested_document():
+    async def scenario(editor: Editor):
+        other = "file:///project/other.py"
+        await editor.open(FRAME)
+        await editor.open(FRAME.replace("Price", "Cost"), other)
+        first = await editor.hover_df()
+        await editor.change(FRAME.replace("Price", "Total"))
+        return first, await editor.hover_df(other), await editor.hover_df()
+
+    first, other, edited = drive(scenario)
+    assert first is not None and "`Price`" in first
+    assert other is not None and "`Cost`" in other
+    assert edited is not None and "`Total`" in edited
+
+
+def test_invalid_edit_clears_previous_results():
+    async def scenario(editor: Editor):
+        await editor.open(FRAME + 'df["Amuont"]\n')
+        diagnostics = await editor.change(FRAME + "df[")
+        return diagnostics, await editor.hover_df()
+
+    assert drive(scenario) == ([], None)
 
 
 def test_deeply_nested_code():
