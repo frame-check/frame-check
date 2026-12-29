@@ -1,9 +1,9 @@
 [project]
-name = "frame-check"
+name = "frame-check-workspace"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "frame-check-core",
+    "frame-check",
     "frame-check-lsp",
 ]
 
@@ -14,7 +14,7 @@ members = [
 ]
 
 [tool.uv.sources]
-frame-check-core = { workspace = true }
+frame-check = { workspace = true }
 frame-check-lsp = { workspace = true }
 
 

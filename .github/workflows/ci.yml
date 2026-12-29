@@ -38,7 +38,9 @@ jobs:
 
       # The development environment has packages that users don't
       - name: Run the installed command
-        run: uv run --isolated --no-project --with ./frame-check-core frame-check --version
+        run: |
+          uv run --isolated --no-project --with ./frame-check-core frame-check --version
+          uv run --isolated --no-project --with ./frame-check-lsp python -c "import frame_check_lsp"
 
   lint-and-benchmark:
     name: Lint and Benchmark

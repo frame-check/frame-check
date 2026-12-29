@@ -5,7 +5,7 @@ A VS Code extension that provides real-time DataFrame column validation for Pyth
 ## Features
 
 - **Real-time error detection**: Identifies when you're trying to access columns that don't exist in your DataFrame
-- **Detailed error messages**: Shows exactly where the DataFrame was defined and what columns are available
+- **Detailed error messages**: Shows what columns are available
 - **Seamless integration**: Works automatically with Python files in VS Code
 - **Configurable**: Customize the language server path and behavior
 
@@ -28,10 +28,15 @@ uv tool install . -e
 
 ### Extension Installation
 
-1. Open VS Code
-2. Go to Extensions (Ctrl+Shift+X)
-3. Search for "Frame Check"
-4. Install the extension
+The extension is not in the Marketplace yet. To run it from a clone of the repository:
+
+```bash
+cd frame-check-extensions/vscode
+npm install
+npm run compile
+```
+
+Then open that directory in VS Code and press F5, which opens a window with the extension.
 
 ## Usage
 

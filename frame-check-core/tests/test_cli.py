@@ -250,7 +250,7 @@ def test_version(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    version = metadata.version("frame-check-core")
+    version = metadata.version("frame-check")
     assert capsys.readouterr().out == f"frame-check {version}\n"
 
 

@@ -1,16 +1,41 @@
 [project]
 name = "frame-check-lsp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Language server for frame-check, which finds missing pandas DataFrame columns"
 readme = "README.md"
 authors = [
     { name = "Luciano Scarpulla", email = "66913960+lucianosrp@users.noreply.github.com"}
 ]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = [
-    "frame-check-core",
-    "pygls==3.0.0",
+keywords = ["pandas", "dataframe", "static analysis", "language server", "lsp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Text Editors :: Integrated Development Environments (IDE)",
+    "Typing :: Typed",
 ]
+dependencies = [
+    # Released together: the server uses more than the public API
+    "frame-check==0.1.0",
+    "lsprotocol>=2025.0.0",
+    "pygls>=3.0.0,<4",
+]
+
+[project.urls]
+Documentation = "https://frame-check.github.io/frame-check/editor/"
+Source = "https://github.com/frame-check/frame-check"
+Issues = "https://github.com/frame-check/frame-check/issues"
+Changelog = "https://github.com/frame-check/frame-check/blob/main/CHANGELOG.md"
 
 [project.scripts]
 frame-check-lsp = "frame_check_lsp:main"
@@ -20,4 +45,4 @@ requires = ["uv_build>=0.13.7,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]
-frame-check-core = { workspace = true }
+frame-check = { workspace = true }

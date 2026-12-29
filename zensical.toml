@@ -63,6 +63,7 @@ Contributing = [
     "contributing/adding-pandas-function.md",
     "contributing/adding-dataframe-method.md",
     "contributing/adding-extractor.md",
+    "contributing/releasing.md",
 ]
 
 [project.plugins.search]
