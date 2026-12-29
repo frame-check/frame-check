@@ -10,13 +10,24 @@ from .dataframe import (
     pivot_table_error,
     reshape_error,
 )
-from .models import DF, PD, UNPACKED, PDFuncResult, Result, Unknown, idx_or_key
+from .models import (
+    DF,
+    PD,
+    UNPACKED,
+    PDFuncResult,
+    Result,
+    Unknown,
+    idx_or_key,
+    option,
+)
 
 
 @PD.register("DataFrame")
 def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
     # columns= defines the result exactly, whatever the data: it names the
     # columns of list/array data and selects (or adds as NaN) for dicts/frames
+    if UNPACKED in keywords and "columns" not in keywords:
+        return None, None
     if len(args) > 2 or "columns" in keywords:
         columns_arg = idx_or_key(args, keywords, idx=2, key="columns")
         if columns_arg is not None:
@@ -51,6 +62,10 @@ def pd_dataframe(args: list[Result], keywords: dict[str, Result]) -> PDFuncResul
 
 @PD.register("read_excel")
 def pd_read_excel(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
+    sheet = option(args, keywords, "sheet_name", 0, idx=1)
+    if not isinstance(sheet, (str, int)):
+        # Several sheets give a dict of frames
+        return None, None
     if isinstance(keywords.get("usecols"), str):
         # Excel column letters and ranges ("A:C"), not names
         return None, None
@@ -174,7 +189,7 @@ def pd_concat(args: list[Result], keywords: dict[str, Result]) -> PDFuncResult:
             return set.intersection(*frames), None
         return set.union(*frames), None
     if axis in (1, "columns"):
-        if "keys" in keywords or keywords.get("ignore_index") is True:
+        if "keys" in keywords or keywords.get("ignore_index", False) is not False:
             # MultiIndex or renumbered columns
             return None, None
         return set.union(*frames), None
@@ -226,8 +241,7 @@ def pd_dataframe_from_dict(
 ) -> PDFuncResult:
     """Handle pd.DataFrame.from_dict(data, orient="columns", dtype, columns)."""
     data = idx_or_key(args, keywords, idx=0, key="data")
-    given = "orient" in keywords or len(args) > 1
-    orient = idx_or_key(args, keywords, idx=1, key="orient") if given else "columns"
+    orient = option(args, keywords, "orient", "columns", idx=1)
     if orient == "columns" and isinstance(data, dict):
         return _dict_columns(data), None
     if orient == "index":
@@ -242,6 +256,8 @@ def pd_dataframe_from_records(
     args: list[Result], keywords: dict[str, Result]
 ) -> PDFuncResult:
     """Handle pd.DataFrame.from_records(data, index, exclude, columns, ...)."""
+    if UNPACKED in keywords:
+        return None, None
     data = idx_or_key(args, keywords, idx=0, key="data")
     if "columns" in keywords or len(args) > 3:
         labels = _labels(idx_or_key(args, keywords, idx=3, key="columns"))

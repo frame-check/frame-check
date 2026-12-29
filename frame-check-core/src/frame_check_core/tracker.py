@@ -14,11 +14,14 @@ class Tracker[M: Strict | Relaxed]:
     In 'relaxed' mode: Missing dependencies are auto-created, never returns errors.
     """
 
-    __slots__ = ("_is_strict", "_order", "columns", "id_", "index", "mode")
+    __slots__ = ("_is_strict", "_order", "columns", "id_", "index", "maybe", "mode")
 
     def __init__(self, id_: str, mode: M = "strict") -> None:  # type: ignore[assignment]
         self.id_ = id_
         self.columns: dict[Label, set[Label]] = {}
+        # Those of `columns` that the frame may not have, e.g. added in one
+        # branch of an `if`
+        self.maybe: set[Label] = set()
         # The names of the index levels (None for an unnamed level), when
         # known exactly, e.g. ("a",) after set_index("a"); None if not known
         self.index: tuple[Label | None, ...] | None = None
@@ -47,6 +50,7 @@ class Tracker[M: Strict | Relaxed]:
         """Remove validated labels without rebuilding unaffected columns."""
         for label in labels:
             del self.columns[label]
+        self.maybe -= labels
 
     @overload
     def try_get(
@@ -135,6 +139,8 @@ class Tracker[M: Strict | Relaxed]:
         # Case 1: Adding a column without dependencies (e.g., df['X'] = 1)
         if column not in columns:
             self.order = None
+        elif self.maybe:
+            self.maybe.discard(column)
         if depends_on is None:
             if column not in columns:
                 columns[column] = set()
@@ -183,6 +189,7 @@ class Tracker[M: Strict | Relaxed]:
             del current[column]
         for column in columns - current.keys():
             current[column] = set()
+        self.maybe &= columns
 
     def copy(self) -> "Tracker[M]":
         """Return an independent copy of this tracker."""
@@ -190,6 +197,7 @@ class Tracker[M: Strict | Relaxed]:
         tracker.columns = {col: set(deps) for col, deps in self.columns.items()}
         tracker._order = self._order
         tracker.index = self.index
+        tracker.maybe = set(self.maybe)
         return tracker
 
     @classmethod

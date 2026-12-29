@@ -11,7 +11,11 @@ from .models import (
     Result,
     Unknown,
     idx_or_key,
+    option,
 )
+
+# The values of `axis` for the rows
+_ROWS = (0, "index", "rows")
 
 
 def _column_labels(value: Result) -> set[Label] | None:
@@ -72,11 +76,13 @@ def df_rename(
         col_mapping = keywords["columns"]
     else:
         # Mapper+axis form: df.rename({"a": "b"}, axis=1) / axis="columns"
-        axis = idx_or_key(args, keywords, idx=1, key="axis")
-        if not (axis == 1 or axis == "columns"):
+        axis = option(args, keywords, "axis", 0, idx=1)
+        if axis in _ROWS:
             # Only the index is renamed
             return columns, None if inplace is True else columns, None
-        col_mapping = idx_or_key(args, keywords, idx=0, key="mapper")
+        col_mapping = Unknown
+        if axis in (1, "columns"):
+            col_mapping = idx_or_key(args, keywords, idx=0, key="mapper")
 
     if not isinstance(col_mapping, dict) or Unknown in col_mapping:
         # A callable (str.upper), an unresolved mapping or an unresolved key
@@ -156,8 +162,8 @@ def df_drop(
 
     # Missing labels raise KeyError unless errors="ignore"
     error = None
-    errors = idx_or_key(args, keywords, key="errors")
-    if labels and errors != "ignore" and (missing := labels - columns):
+    errors = option(args, keywords, "errors", "raise")
+    if labels and errors == "raise" and (missing := labels - columns):
         error = IllegalAccess(missing=sorted_labels(missing))
 
     if inplace is True:
@@ -331,8 +337,7 @@ def df_agg(
     """
     if UNPACKED in keywords or args[1:]:
         return columns, None, None
-    axis = keywords.get("axis", 0)
-    if axis not in (0, "index", "rows"):
+    if keywords.get("axis", 0) not in _ROWS:
         return columns, None, None
     func = idx_or_key(args, keywords, idx=0, key="func")
     if isinstance(func, list):
@@ -416,9 +421,9 @@ def df_eval(
 ) -> DFFuncResult:
     # Assignments ("C = A * 2") add columns, to a copy or in place; a plain
     # expression evaluates to a Series (or scalar) instead of a frame.
-    inplace = Unknown if UNPACKED in keywords else keywords.get("inplace", False)
+    inplace = keywords.get("inplace", False)
     # What an assignment we can't resolve does to the original frame
-    unknown = None if inplace is True or inplace is Unknown else columns
+    unknown = None if inplace is True else columns
 
     expr = _expression(args, keywords)
     lines = None
@@ -448,8 +453,6 @@ def df_eval(
         return columns, None, error  # a Series, not a frame
     if inplace is True:
         return new_columns, None, error
-    if inplace is Unknown:
-        return None, None, error
     return columns, new_columns, error
 
 
@@ -461,8 +464,7 @@ def df_eval(
 def df_sort_values(
     columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
-    axis = idx_or_key(args, keywords, key="axis")
-    if axis == 1 or axis == "columns":
+    if option(args, keywords, "axis", 0) not in _ROWS:
         # Sorting columns by row labels
         return _same_columns(columns, args, keywords)
     by = idx_or_key(args, keywords, idx=0, key="by")
@@ -484,6 +486,9 @@ def df_dropna(
     # Rows are dropped by default; dropna(axis=1) may remove columns, but
     # keeping the full set can't produce false positives.
     subset = idx_or_key(args, keywords, key="subset")
+    if option(args, keywords, "axis", 0) not in _ROWS:
+        # The subset is of row labels
+        subset = Unknown
     return _same_columns(columns, args, keywords, required=subset)
 
 
@@ -612,6 +617,11 @@ def merge_columns(
         return None, None
     right_columns = right.columns
 
+    if any(
+        keywords.get(key) is Unknown
+        for key in ("how", "left_index", "right_index", "indicator")
+    ):
+        return None, None
     left_index = keywords.get("left_index") is True
     right_index = keywords.get("right_index") is True
     missing_left: set[Label] = set()
@@ -629,12 +639,15 @@ def merge_columns(
         missing_left, missing_right = on - left, on - right_columns
         shared = on
     elif keywords.get("left_on") is not None or keywords.get("right_on") is not None:
-        left_on = _column_labels(keywords.get("left_on") or [])
-        right_on = _column_labels(keywords.get("right_on") or [])
-        if left_on is None or right_on is None:
+        left_on, left_known = _label_list(keywords.get("left_on"))
+        right_on, right_known = _label_list(keywords.get("right_on"))
+        if not (left_known and right_known):
+            # Arrays as keys may add columns ("key_0")
             return None, None
-        missing_left, missing_right = left_on - left, right_on - right_columns
-        shared = left_on & right_on
+        missing_left = set(left_on) - left
+        missing_right = set(right_on) - right_columns
+        # Two keys are a single column only if they are matched to each other
+        shared = {a for a, b in zip(left_on, right_on, strict=False) if a == b}
     else:
         # Default: join on the columns both frames have
         shared = left & right_columns
@@ -875,7 +888,7 @@ def df_set_index(
     if missing := [label for label in labels if label not in columns]:
         error = IllegalAccess(missing=list(dict.fromkeys(missing)))
     new_columns = columns
-    if keywords.get("drop", True) is not False:
+    if keywords.get("drop", True) is True:
         new_columns = columns - set(labels)
     if keywords.get("inplace") is True:
         return new_columns, None, error
@@ -890,10 +903,12 @@ def df_reindex(
     if "columns" in keywords:
         labels = keywords["columns"]
     else:
-        axis = keywords.get("axis")
-        if not (axis == 1 or axis == "columns"):
+        axis = option(args, keywords, "axis", 0)
+        if axis in _ROWS or axis is None:
             # Only the index is reindexed
             return columns, columns, None
+        if axis not in (1, "columns"):
+            return columns, None, None
         labels = idx_or_key(args, keywords, idx=0, key="labels")
 
     names = _column_labels(labels)
@@ -911,7 +926,7 @@ def df_set_axis(
         # pandas < 2 could set the axis in place
         return None, None, None
     axis = keywords.get("axis", 0)
-    if axis in (0, "index", "rows"):
+    if axis in _ROWS:
         return columns, columns, None
     labels = idx_or_key(args, keywords, idx=0, key="labels")
     if (
@@ -929,8 +944,8 @@ def df_filter(
     columns: set[Label], args: list[Result], keywords: dict[str, Result]
 ) -> DFFuncResult:
     params = bind_positional(args, keywords, ("items", "like", "regex", "axis"))
-    axis = params.get("axis")
-    if axis in (0, "index", "rows"):
+    axis = option([], params, "axis", None)
+    if axis in _ROWS:
         # Filters row labels
         return columns, columns, None
     if axis not in (None, 1, "columns"):
@@ -962,7 +977,12 @@ def df_groupby(
     # level= aren't checked either.
     by = idx_or_key(args, keywords, idx=0, key="by")
     error = None
-    if is_label(by) and keywords.get("level") is None and by not in columns:
+    if (
+        is_label(by)
+        and option(args, keywords, "level", None) is None
+        and option(args, keywords, "axis", 0) in _ROWS
+        and by not in columns
+    ):
         error = IllegalAccess(missing=[by])
     return columns, None, error
 

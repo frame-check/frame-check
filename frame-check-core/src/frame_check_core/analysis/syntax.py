@@ -1,7 +1,7 @@
 """Small questions about the syntax of the checked code."""
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from frame_check_core.labels import Label, literal_label
@@ -184,6 +184,38 @@ def _literal_labels(expr: ast.expr) -> list[Label] | None:
 
 def _not(condition: Callable[[], bool]) -> bool:
     return not condition()
+
+
+def _names_in(nodes: Iterable[ast.AST]) -> set[str]:
+    """The names used anywhere in `nodes`."""
+    names: set[str] = set()
+    # Like ast.walk, but quicker, as this runs for every branch
+    pending: list[Any] = list(nodes)
+    while pending:
+        node = pending.pop()
+        cls = type(node)
+        if cls is ast.Name:
+            names.add(node.id)
+        elif cls is ast.Attribute:
+            pending.append(node.value)
+        elif cls is ast.Call:
+            pending.append(node.func)
+            pending += node.args
+            pending += node.keywords
+        elif cls is ast.Subscript:
+            pending.append(node.value)
+            pending.append(node.slice)
+        elif cls is ast.BinOp:
+            pending.append(node.left)
+            pending.append(node.right)
+        elif cls is not ast.Constant:
+            for field in node._fields:
+                value = getattr(node, field, None)
+                if type(value) is list:
+                    pending += [item for item in value if isinstance(item, ast.AST)]
+                elif isinstance(value, ast.AST):
+                    pending.append(value)
+    return names
 
 
 def _references_name(node: ast.AST, name: str) -> bool:

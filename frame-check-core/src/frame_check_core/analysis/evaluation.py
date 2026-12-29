@@ -2,9 +2,13 @@
 
 import ast
 from collections.abc import Iterable
+from functools import partial
 
 from frame_check_core import diagnostic
-from frame_check_core.analysis.axis_names import _INDEX_KEY_METHODS
+from frame_check_core.analysis.axis_names import (
+    _INDEX_KEY_METHODS,
+    _INDEX_PRESERVING_METHODS,
+)
 from frame_check_core.analysis.frame_values import FRAME_FUNCTIONS, returns_new_frame
 from frame_check_core.analysis.index_names import IndexNames
 from frame_check_core.analysis.name_uses import _constant_labels
@@ -28,12 +32,37 @@ from frame_check_core.handlers.groupby import GroupBy, Indexed
 from frame_check_core.handlers.models import (
     DF,
     PD,
+    DFFuncResult,
     FrameValue,
+    Result,
+    call_with_inplace,
     get_result,
     parse_args,
 )
-from frame_check_core.labels import Label, literal_label
+from frame_check_core.labels import Label, is_label, literal_label
 from frame_check_core.tracker import Tracker
+
+# Methods whose result may lack some of the columns: those of other dtypes, or
+# with missing values
+_DROPPING_METHODS = frozenset(
+    {
+        *("agg", "aggregate", "corr", "cov", "describe", "ewm", "expanding"),
+        *("rolling", "select_dtypes"),
+    }
+)
+
+# Methods whose result has the same labels, less those dropped
+_KEEPING_LABELS = _INDEX_PRESERVING_METHODS - {"add_prefix", "add_suffix", "rename"}
+
+
+def _reset_named_index(
+    index: tuple[Label | None, ...],
+    columns: set[Label],
+    args: list[Result],
+    keywords: dict[str, Result],
+) -> DFFuncResult:
+    """The handler of `reset_index` for a frame with the index names `index`."""
+    return reset_index_result(columns, index, args, keywords)
 
 
 class Evaluation(IndexNames):
@@ -58,8 +87,10 @@ class Evaluation(IndexNames):
             return False
 
         # Register the new DataFrame
+        maybe = self._may_lack(value, frame[1])
         self.dfs[target] = Tracker.new_with_columns(target, columns=list(frame[1]))
         self.dfs[target].order = self._column_order(value, frame[1])
+        self.dfs[target].maybe = set(maybe)
         self._update_named_index(target, value)
         self._update_named_columns(target, value)
         return True
@@ -79,7 +110,7 @@ class Evaluation(IndexNames):
             The created frame's columns, or None if they can't be determined.
         """
         function = PD.get_method(function_name)
-        if function is None:
+        if function is None or function_name in self._patched:
             return None
         # Errors are reported once, however many times the call is run
         report = id(call) not in self._evaluated_calls
@@ -109,7 +140,15 @@ class Evaluation(IndexNames):
                     available_cols=error.available or [],
                 ),
             )
-        return None if created_df is None else created_df.columns
+        if created_df is None:
+            return None
+        if function_name == "merge":
+            left, right = (
+                call.args[i] if len(call.args) > i else _keyword(call, key)
+                for i, key in enumerate(("left", "right"))
+            )
+            created_df.columns |= self._uncertain_overlap(left, right)
+        return created_df.columns
 
     def _call_method(
         self, label: str, columns: Iterable[Label], call: ast.Call, method_name: str
@@ -129,7 +168,7 @@ class Evaluation(IndexNames):
             The (original, updated, returned) frames, or None if the method
             has no registered handler.
         """
-        if method_name not in DF.func_registry:
+        if method_name not in DF.func_registry or method_name in self._patched:
             return None
         method = DF(columns).get_method(method_name)
         if method is None:
@@ -154,6 +193,15 @@ class Evaluation(IndexNames):
         ):
             # The variable column is named after the columns axis
             returned_df = None
+        if (
+            method_name in ("merge", "join")
+            and returned_df is not None
+            and isinstance(call.func, ast.Attribute)
+        ):
+            other = "right" if method_name == "merge" else "other"
+            returned_df.columns |= self._uncertain_overlap(
+                call.func.value, call.args[0] if call.args else _keyword(call, other)
+            )
         index = None
         if method_name == "reset_index" and isinstance(call.func, ast.Attribute):
             index = self._known_index(call.func.value)
@@ -163,8 +211,12 @@ class Evaluation(IndexNames):
             argsv, keywordsv = parse_args(
                 call.args, call.keywords, self.definitions, self._frame_arg
             )
-            updated, returned, _ = reset_index_result(
-                set(method.df.columns), index, argsv, keywordsv
+            updated, returned, _ = call_with_inplace(
+                method_name,
+                partial(_reset_named_index, index),
+                method.df.columns,
+                argsv,
+                keywordsv,
             )
             updated_df = None if updated is None else DF(updated)
             returned_df = None if returned is None else DF(returned)
@@ -195,6 +247,92 @@ class Evaluation(IndexNames):
                 ),
             )
         return method.df, updated_df, returned_df
+
+    def _uncertain_overlap(
+        self, left: ast.expr | None, right: ast.expr | None
+    ) -> frozenset[Label]:
+        """
+        The columns that two joined frames may or may not both have.
+
+        They keep their name in the result if only one has them, and get
+        suffixes otherwise.
+        """
+        if left is None or right is None:
+            return frozenset()
+        frames = self._eval_frame(left), self._eval_frame(right)
+        if frames[0] is None or frames[1] is None:
+            return frozenset()
+        both = frames[0][1] & frames[1][1]
+        return self._may_lack(left, both) | self._may_lack(right, both)
+
+    def _may_lack(self, expr: ast.expr, columns: Iterable[Label]) -> frozenset[Label]:
+        """
+        Those of `columns`, known for the frame `expr`, that it may not have.
+
+        A superset of them: if a frame `expr` is made from may lack some,
+        and its columns are renamed or combined on the way, any may. Only
+        the spine is walked, like in `_index_may_be_named`.
+        """
+        renamed = False
+        while True:
+            match expr:
+                case ast.Name(id=name):
+                    tracker = self.dfs.get(name)
+                    if tracker is None or not tracker.maybe:
+                        return frozenset()
+                    return frozenset(
+                        columns if renamed else tracker.maybe.intersection(columns)
+                    )
+                case ast.NamedExpr(value=value):
+                    expr = value
+                case ast.Call(func=func, args=args, keywords=keywords) if (
+                    self._pandas_function(func) is not None
+                ):
+                    if self._any_frame(args, keywords, self._lacks_some):
+                        return frozenset(columns)
+                    return frozenset()
+                case ast.Call() if (summary := self._call_helper(expr)) is not None:
+                    return (
+                        frozenset(columns if renamed else summary.maybe)
+                        & summary.columns
+                    )
+                case ast.Call(func=ast.Name(id=name)) if name in self._functions:
+                    return self._functions[name].maybe
+                case ast.Call(
+                    func=ast.Attribute(value=inner, attr=method),
+                    args=args,
+                    keywords=keywords,
+                ):
+                    if method in _DROPPING_METHODS or (
+                        method == "dropna" and _keyword(expr, "axis") is not None
+                    ):
+                        return frozenset(columns)
+                    if method not in _KEEPING_LABELS:
+                        renamed = True
+                        if self._any_frame(args, keywords, self._lacks_some):
+                            return frozenset(columns)
+                    expr = inner
+                case (
+                    ast.Subscript(slice=ast.List())
+                    | ast.Subscript(slice=ast.Tuple(elts=[_, ast.List()]))
+                ):
+                    # A selection of columns: they must exist
+                    return frozenset()
+                case ast.Subscript(value=inner) | ast.Attribute(value=inner):
+                    expr = inner
+                case _ if (operands := _operands(expr)) is not None:
+                    if any(self._lacks_some(operand) for operand in operands):
+                        return frozenset(columns)
+                    return frozenset()
+                case _:
+                    return frozenset()
+
+    def _lacks_some(self, expr: ast.expr) -> bool:
+        """Whether `expr` is a frame that may lack one of its known columns."""
+        if isinstance(expr, ast.Constant):
+            return False
+        frame = self._eval_frame(expr)
+        return frame is not None and bool(self._may_lack(expr, frame[1]))
 
     def _frame_arg(self, expr: ast.expr) -> DF | None:
         """Resolve a handler argument to a tracked frame, e.g. `other` in `df.merge(other)`."""
@@ -665,6 +803,7 @@ class Evaluation(IndexNames):
         column dependencies.
         """
         order = self._column_order(value, columns)
+        maybe = self._may_lack(value, columns)
         tracker = self.dfs.get(target)
         if tracker is not None and _root_name(value) == target:
             self._unshare(target).set_columns(set(columns))
@@ -673,6 +812,7 @@ class Evaluation(IndexNames):
         self._update_named_index(target, value)
         self._update_named_columns(target, value)
         self.dfs[target].order = order
+        self.dfs[target].maybe = set(maybe)
 
     def _column_order(
         self, expr: ast.expr, columns: Iterable[Label]
@@ -712,6 +852,42 @@ class Evaluation(IndexNames):
         ):
             return None
         return tuple(labels)
+
+    def _apply_nested_inplace(self, call: ast.Call) -> None:
+        """
+        Apply an in-place method call inside an expression, or that may not
+        run (`c and df.insert(0, "a", 1)`, `[df.insert(...) for ...]`).
+
+        It may run any number of times: the frame keeps the columns it had.
+        """
+        func = call.func
+        if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
+            return
+        name, method = func.value.id, func.attr
+        if name not in self.dfs or id(call) in self._applied_inplace:
+            return
+        if method == "__setitem__":
+            self._applied_inplace.add(id(call))
+            label = get_result(call.args[0], self.definitions) if call.args else None
+            self._add_columns(name, [label] if is_label(label) else None)
+            return
+        if method != "insert" and not any(
+            kw.arg is None
+            or (
+                kw.arg == "inplace"
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+            )
+            for kw in call.keywords
+        ):
+            return
+        self._applied_inplace.add(id(call))
+        tracker = self.dfs[name]
+        result = self._call_method(name, tracker.columns, call, method)
+        if result is None:
+            return
+        updated = result[1]
+        self._add_columns(name, None if updated is None else updated.columns)
+        self._mark_named(self._named_index, name)
 
     def _melt_var_name_from_columns(self, call: ast.Call, offset: int) -> bool:
         """
@@ -755,6 +931,8 @@ class Evaluation(IndexNames):
 
         if method_name == "pipe" and self._helpers:
             return False
+        if method_name in DF.func_registry:
+            self._applied_inplace.add(id(call))
         if (grouped := self._eval_grouped(call)) is not None:
             # A GroupBy, or an aggregation (only frames are bound)
             if target is not None:
@@ -814,12 +992,23 @@ class Evaluation(IndexNames):
                 # Changed in place in a way we can't follow: stop tracking
                 self._untrack(label)
             elif updated_df.columns != original_df.columns:
+                added = updated_df.columns - original_df.columns
                 tracker.set_columns(updated_df.columns)
+                if inplace is not None and not isinstance(inplace, ast.Constant):
+                    # It may not have been changed
+                    tracker.maybe = set(updated_df.columns)
+                elif tracker.maybe:
+                    # E.g. the new name of a column it may not have
+                    tracker.maybe |= added
             if updated_df is not None and not (
                 inplace is None
                 or (isinstance(inplace, ast.Constant) and inplace.value is False)
             ):
-                tracker.index = index
+                # Unless it's certain that the call was in place
+                certain = isinstance(inplace, ast.Constant)
+                tracker.index = index if certain else None
+                if not certain:
+                    self._mark_named(self._named_index, label)
 
         if target is None:
             return True

@@ -19,9 +19,13 @@ class Reads(Assignment):
         """Record bound names; don't descend into the `ctx` child."""
         if type(node.ctx) is ast.Store:
             self._bound.add(node.id)
+            self._assigned.add(node.id)
             self._functions.pop(node.id, None)
+            if node.id in self.pandas_aliases or node.id in self.pandas_names:
+                self.pandas_aliases.discard(node.id)
+                self.pandas_names.pop(node.id, None)
         elif type(node.ctx) is ast.Del:
-            self._functions.pop(node.id, None)
+            self._rebind(node.id)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         """
@@ -31,6 +35,7 @@ class Reads(Assignment):
         change it.
         """
         self._forget_mutated(node.value)
+        self._skip_accessor(node)
         if type(node.ctx) is ast.Load and id(node) not in self._skip_subscripts:
             self._check_attribute_read(node)
         self.generic_visit(node)
@@ -71,6 +76,7 @@ class Reads(Assignment):
                 df_name=label,
                 available_cols=columns,
             ),
+            attribute=True,
         )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -83,6 +89,17 @@ class Reads(Assignment):
         target = node.target
         if isinstance(target, ast.Name):
             self.definitions.pop(target.id, None)
+            if target.id in self.dfs:
+                # df += other: aligned on the columns of both
+                result = ast.BinOp(
+                    left=ast.Name(target.id, ast.Load()), op=node.op, right=node.value
+                )
+                frame = self._eval_frame(ast.copy_location(result, node))
+                # The node, and so its id, won't exist anymore
+                self._frames.pop(id(result), None)
+                self._frames.pop(id(result.left), None)
+                if frame is not None:
+                    self._add_columns(target.id, frame[1])
             return self.generic_visit(node)
         self._forget_mutated(target)
         if isinstance(target, ast.Subscript):
@@ -254,12 +271,10 @@ class Reads(Assignment):
         # Chained read: df.assign(A=1)["A"], (df := load(...))["A"],
         # df[df["A"] > 0]["B"] (not df[mask]["B"] = 1, which sets a column on
         # a copy)
-        if isinstance(node.value, (ast.Call, ast.NamedExpr)) or (
-            isinstance(node.ctx, ast.Load)
-            and (
-                (isinstance(node.value, ast.Subscript) and _row_mask(node.value.slice))
-                or _operands(node.value) is not None
-            )
+        if isinstance(node.ctx, ast.Load) and (
+            isinstance(node.value, (ast.Call, ast.NamedExpr))
+            or (isinstance(node.value, ast.Subscript) and _row_mask(node.value.slice))
+            or _operands(node.value) is not None
         ):
             self._check_chained_read(node)
             return self.generic_visit(node)

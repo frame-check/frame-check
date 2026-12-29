@@ -26,6 +26,8 @@ frame-check/
 │   │   │   ├── index_names.py # Whether the index or columns axis is named
 │   │   │   ├── evaluation.py  # Expressions to the columns they produce
 │   │   │   ├── frame_values.py # What gives a frame, whatever its columns
+│   │   │   ├── conditions.py  # Conditions known to be true or false
+│   │   │   ├── escapes.py     # Frames changed without using their name
 │   │   │   ├── functions.py   # Functions, comprehensions, helper calls
 │   │   │   ├── flow.py        # Branches, loops, try blocks
 │   │   │   ├── assignment.py  # Assignments and deletions

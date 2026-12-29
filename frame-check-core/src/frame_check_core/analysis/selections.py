@@ -10,6 +10,7 @@ from frame_check_core.analysis.syntax import (
     _keyword,
     _literal_labels,
     _literal_strs,
+    _references_name,
 )
 from frame_check_core.labels import Label, literal_label
 
@@ -297,6 +298,60 @@ def _row_mask(key: ast.expr) -> bool:
         isinstance(child, ast.Attribute) and child.attr == "columns"
         for child in ast.walk(key)
     )
+
+
+# Methods giving labels among those they are called on
+_LABEL_METHODS = frozenset(
+    {
+        *("copy", "difference", "drop", "filter", "intersection", "select_dtypes"),
+        *("sort_values", "to_list", "tolist", "unique"),
+    }
+)
+
+
+# Methods and numpy functions that give a mask when used in a key
+_MASK_METHODS = frozenset(
+    {
+        *("all", "any", "astype", "fillna", "isfinite", "isinf", "isnan", "isnat"),
+        *("logical_and", "logical_not", "logical_or", "to_numpy"),
+    }
+)
+
+
+def _selects_existing(key: ast.expr, frame: str) -> bool:
+    """
+    Whether `frame[key] = ...` or `frame.loc[:, key] = ...` certainly adds no
+    columns, for a `key` that uses the frame.
+
+    That is a selection of rows (see `_row_mask`), or of columns it has:
+    `df.columns[1:]`, `df.select_dtypes("number").columns`, `[c for c in df
+    if c != "a"]`, `df.columns != "a"`. A label made from its columns
+    (`df.columns[0] + "_x"`) isn't one.
+    """
+    match key:
+        case ast.Compare() | ast.UnaryOp(op=ast.Invert()):
+            return _references_name(key, frame)
+        case ast.BinOp(op=ast.BitAnd() | ast.BitOr() | ast.BitXor()):
+            return _references_name(key, frame)
+        case ast.Call(func=ast.Name(id="list" | "sorted" | "set"), args=[arg]):
+            return _selects_existing(arg, frame)
+        case ast.Call(func=ast.Attribute(value=value, attr=method)):
+            if method in _MASK_PREDICATES or method in _MASK_METHODS:
+                return _references_name(key, frame)
+            return method in _LABEL_METHODS and _selects_existing(value, frame)
+        case ast.Name(id=name):
+            return name == frame
+        case ast.Attribute(value=value, attr="columns" | "values"):
+            return _selects_existing(value, frame)
+        case ast.Subscript(value=value):
+            # df.columns[:3], or a mask in a column: df[df["is_new"]]
+            return _references_name(value, frame)
+        case ast.ListComp(
+            elt=ast.Name(id=name),
+            generators=[ast.comprehension(target=ast.Name(id=target), iter=items)],
+        ):
+            return name == target and _selects_existing(items, frame)
+    return False
 
 
 # Methods giving a boolean mask, as in df[df["a"].isin([1, 2])]

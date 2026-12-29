@@ -300,15 +300,19 @@ def test_cam_15_unanalyzable_eval_result_is_untracked(line: str):
     [
         "df.eval(expr, inplace=True)",
         'df.eval("C = (", inplace=True)',
-        'df.eval("C = A", inplace=flag)',
         'df.eval("`new col` = A", inplace=True)',
         "df.eval(**opts)",
     ],
 )
 def test_cam_15_unanalyzable_inplace_eval_stops_tracking(line: str):
-    fc = Checker.check(SETUP + f"expr = load()\nflag = load()\n{line}\n")
+    fc = Checker.check(SETUP + f"expr = load()\n{line}\n")
     assert fc.diagnostics == []
     assert "df" not in fc.dfs
+
+
+def test_cam_15_eval_that_may_be_in_place_may_add_the_column():
+    fc = Checker.check(SETUP + 'flag = load()\ndf.eval("C = A", inplace=flag)\n')
+    assert set(fc.dfs["df"].columns) == COLUMNS | {"C"}
 
 
 def test_cam_15_unknown_eval_without_inplace_keeps_original_columns():
