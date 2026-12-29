@@ -30,7 +30,7 @@ class _Version(argparse.Action):
         )
 
     def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> None:
-        print(f"{parser.prog} {metadata.version('frame-check-core')}")
+        print(f"{parser.prog} {metadata.version('frame-check')}")
         parser.exit()
 
 
