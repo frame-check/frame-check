@@ -202,6 +202,12 @@ def _names_in(nodes: Iterable[ast.AST]) -> set[str]:
             pending.append(node.func)
             pending += node.args
             pending += node.keywords
+        elif cls is ast.Subscript:
+            pending.append(node.value)
+            pending.append(node.slice)
+        elif cls is ast.BinOp:
+            pending.append(node.left)
+            pending.append(node.right)
         elif cls is not ast.Constant:
             for field in node._fields:
                 value = getattr(node, field, None)

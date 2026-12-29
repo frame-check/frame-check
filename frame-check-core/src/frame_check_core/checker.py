@@ -241,11 +241,12 @@ class Checker(Reads):
 
     def _visit_call(self, node: ast.Call) -> None:
         """Check a call and its arguments; see `visit_Call`."""
+        func = node.func
         if self._helpers and (
-            isinstance(node.func, ast.Name)
-            and node.func.id in self._helpers
-            or isinstance(node.func, ast.Attribute)
-            and node.func.attr == "pipe"
+            isinstance(func, ast.Name)
+            and func.id in self._helpers
+            or isinstance(func, ast.Attribute)
+            and func.attr == "pipe"
         ):
             # Python evaluates the receiver and arguments before the body
             # can mutate any frame referenced by those expressions.
@@ -255,22 +256,20 @@ class Checker(Reads):
         # A scalar selection on a named frame produces a Series. Visiting
         # its children checks the label. An enclosing chain can still ask
         # _eval_grouped for the result of e.g. value_counts().
-        if (
-            isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Subscript)
-            and isinstance(node.func.value.value, ast.Name)
-            and isinstance(node.func.value.slice, ast.Constant)
-        ):
-            self.generic_visit(node)
-            return
-        if (
-            isinstance(node.func, ast.Attribute)
-            and id(node) not in self._evaluated_calls
-            and self._is_frame_root(_root_name(node))
-        ):
-            # Only chains rooted at a tracked frame or pandas can produce a
-            # frame; skipping the rest is cheap (np.where(...), s.str.lower())
-            self._eval_frame(node)
+        if isinstance(func, ast.Attribute):
+            receiver = func.value
+            if (
+                not (
+                    isinstance(receiver, ast.Subscript)
+                    and isinstance(receiver.value, ast.Name)
+                    and isinstance(receiver.slice, ast.Constant)
+                )
+                and id(node) not in self._evaluated_calls
+                and self._is_frame_root(_root_name(node))
+            ):
+                # Only chains rooted at a tracked frame or pandas can produce a
+                # frame; skipping the rest is cheap (np.where(...), s.str.lower())
+                self._eval_frame(node)
         self.generic_visit(node)
 
     def visit_Expr(self, node: ast.Expr) -> None:

@@ -285,6 +285,8 @@ class Assignment(Flow):
         Not `df2 = df`: they are aliases then.
         """
         value = node.value
+        if isinstance(value, (ast.Compare, ast.BinOp, ast.Constant)):
+            return  # A new object
         if isinstance(value, ast.Name):
             if all(
                 isinstance(target, ast.Name) or _root_name(target) in self.dfs

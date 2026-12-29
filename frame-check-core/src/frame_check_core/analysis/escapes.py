@@ -341,31 +341,37 @@ def _is_new(value: ast.expr) -> bool:
     return False
 
 
+_LITERALS = frozenset({ast.List, ast.Dict, ast.Tuple})
+
+# The expressions that `held_values` looks into, besides some calls
+_HOLDING = _LITERALS | {
+    *(ast.Set, ast.BoolOp, ast.IfExp, ast.Starred, ast.NamedExpr, ast.Subscript)
+}
+
+
 def held_names(expr: ast.expr) -> list[str]:
     """The names whose values `expr` evaluates to or holds (see `held_values`)."""
+    cls = type(expr)
+    if cls is ast.Constant or cls is ast.Attribute:
+        return []
     if isinstance(expr, ast.Name):
         return [expr.id]
-    if isinstance(expr, _HOLDING_NOTHING):
-        return []
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
-        receiver = expr.func.value
-        if isinstance(receiver, (ast.Name, ast.Subscript, ast.Attribute, ast.Call)):
-            # df.head(): a new object, or one that isn't followed
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            if func.id not in PASSING_BUILTINS:
+                return []
+        elif not isinstance(func, ast.Attribute) or type(func.value) not in _LITERALS:
             return []
-    if isinstance(expr, ast.List):
-        elements = [e for e in expr.elts if not isinstance(e, ast.Constant)]
-        return [name for element in elements for name in held_names(element)]
+    elif cls not in _HOLDING:
+        return []
     return [value.id for value in held_values(expr) if isinstance(value, ast.Name)]
-
-
-# Common expressions that evaluate to a new object, or that aren't followed
-_HOLDING_NOTHING = (ast.Constant, ast.Attribute, ast.Compare, ast.BinOp, ast.JoinedStr)
 
 
 def held_values(expr: ast.expr) -> Iterator[ast.expr]:
     """
     The expressions whose value `expr` evaluates to or holds: the items of
-    a list or dict, either side of `a if c else b`, ...
+    a list or dict, either side of `a if c else b`, ... Without constants.
     """
     match expr:
         case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
@@ -392,8 +398,13 @@ def held_values(expr: ast.expr) -> Iterator[ast.expr]:
         case _:
             yield expr
             return
+    if set(map(type, children)) == {ast.Constant}:
+        return  # Quicker for long lists of labels or data
     for child in children:
-        if isinstance(child, (ast.Name, *_HOLDING_NOTHING)):
+        cls = type(child)
+        if cls is ast.Constant:
+            continue
+        if cls is ast.Name:
             yield child
         else:
             yield from held_values(child)

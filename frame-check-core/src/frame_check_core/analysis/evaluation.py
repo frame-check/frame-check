@@ -860,13 +860,12 @@ class Evaluation(IndexNames):
 
         It may run any number of times: the frame keeps the columns it had.
         """
-        match call.func:
-            case ast.Attribute(value=ast.Name(id=name), attr=method) if (
-                name in self.dfs and id(call) not in self._applied_inplace
-            ):
-                pass
-            case _:
-                return
+        func = call.func
+        if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
+            return
+        name, method = func.value.id, func.attr
+        if name not in self.dfs or id(call) in self._applied_inplace:
+            return
         if method == "__setitem__":
             self._applied_inplace.add(id(call))
             label = get_result(call.args[0], self.definitions) if call.args else None

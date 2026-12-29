@@ -54,6 +54,8 @@ class Conditions(Evaluation):
     def _truth(self, expr: ast.expr) -> bool | None:
         """Whether `expr` is certainly true or false, or None if unknown."""
         match expr:
+            case ast.Compare(left=left, ops=[op], comparators=[right]):
+                return self._comparison_truth(left, op, right)
             case ast.Constant(value=value):
                 return bool(value)
             case ast.Name(id=name):
@@ -70,8 +72,6 @@ class Conditions(Evaluation):
                 if decisive in results:
                     return decisive
                 return None if None in results else not decisive
-            case ast.Compare(left=left, ops=[op], comparators=[right]):
-                return self._comparison_truth(left, op, right)
             case ast.Attribute(value=inner, attr="empty"):
                 # Without columns there is no data
                 columns = self._certain_columns(inner)

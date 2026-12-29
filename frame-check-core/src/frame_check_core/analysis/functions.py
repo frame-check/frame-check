@@ -318,18 +318,21 @@ class Functions(Conditions):
         Let the arguments of a call be changed indirectly (see `_escape`), if
         it's to a function of the module that wasn't analysed, or stores them.
         """
-        if not call.args and not call.keywords:
-            if isinstance(call.func, ast.Name) and call.func.id == "globals":
-                self.dfs.clear()
-                self.definitions.clear()
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in ("exec", "globals"):
+            # They may do anything to any name
+            self.dfs.clear()
+            self.definitions.clear()
             return
-        arguments = [*call.args, *(kw.value for kw in call.keywords)]
-        match call.func:
-            case ast.Name(id="exec" | "globals"):
-                # They may do anything to any name
-                self.dfs.clear()
-                self.definitions.clear()
-                return
+        arguments = call.args
+        if call.keywords:
+            arguments = [*arguments, *[kw.value for kw in call.keywords]]
+        for argument in arguments:
+            if not isinstance(argument, ast.Constant):
+                break
+        else:
+            return
+        match func:
             case ast.Name(id="setattr") if arguments and isinstance(
                 arguments[0], ast.Name
             ):
