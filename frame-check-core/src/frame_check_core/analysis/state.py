@@ -53,6 +53,7 @@ def _same_state(a: _State, b: _State) -> bool:
         elif (
             x.mode != y.mode
             or x.columns != y.columns
+            or x.maybe != y.maybe
             or x.index != y.index
             or x.order != y.order
             or pairs.setdefault(id(y), id(x)) != id(x)
@@ -95,6 +96,8 @@ class _FrameSchema:
     # The names of its index levels, if known exactly (see `_known_index`)
     index: tuple[Label | None, ...] | None = None
     order: tuple[Label, ...] | None = None
+    # The columns it may not have (see `Tracker.maybe`)
+    maybe: frozenset[Label] = frozenset()
 
 
 class State(ast.NodeVisitor):
@@ -494,7 +497,9 @@ class State(ast.NodeVisitor):
             return
         tracker = self.dfs[name]
         for label in labels:
-            tracker.try_add(label)
+            if label not in tracker.columns:
+                tracker.try_add(label)
+                tracker.maybe.add(label)
 
     def _is_frame_root(self, name: str | None) -> bool:
         """Whether a chain starting at `name` can evaluate to a frame."""

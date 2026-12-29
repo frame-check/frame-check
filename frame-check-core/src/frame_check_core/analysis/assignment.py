@@ -12,13 +12,16 @@ from frame_check_core.analysis.axis_names import (
     _indexer_target,
 )
 from frame_check_core.analysis.flow import Flow
-from frame_check_core.analysis.selections import _keeps_columns, _window_aggregation
+from frame_check_core.analysis.selections import (
+    _keeps_columns,
+    _selects_existing,
+    _window_aggregation,
+)
 from frame_check_core.analysis.syntax import (
     _collect_target_names,
     _may_be_itself,
     _not,
     _operands,
-    _references_name,
     _root_name,
 )
 from frame_check_core.extractors import extract, extract_single_column_ref
@@ -71,7 +74,8 @@ class Assignment(Flow):
                 self._apply_indexer_assignment(target)
             case ast.Subscript(value=ast.Name(id=name)) if name in self.dfs:
                 if (ref := extract_single_column_ref(target)) is not None:
-                    self._add_columns(name, ref.col_names)
+                    for column in ref.col_names:
+                        self.dfs[name].try_add(column)
                 else:
                     self._apply_dynamic_column_assignment(target)
 
@@ -80,10 +84,9 @@ class Assignment(Flow):
         Handle `df[key] = ...` where `key` isn't a literal label.
 
         A key that resolves to labels through definitions (`name = "x"`)
-        adds them. A key derived from the frame itself (a boolean row mask
-        like `df[df["A"] > 0] = 0`) adds no columns. Any other key (a loop
-        variable, a call) may add any column, so the frame stops being
-        tracked.
+        adds them. One selecting rows or columns that the frame has adds
+        none (see `_selects_existing`). Any other key (a loop variable, a
+        call) may add any column, so the frame stops being tracked.
         """
         match target:
             case ast.Subscript(value=ast.Name(id=df_name), slice=key):
@@ -109,7 +112,7 @@ class Assignment(Flow):
             for column in labels:
                 if is_label(column):
                     tracker.try_add(column)
-        elif not _references_name(key, df_name):
+        elif not _selects_existing(key, df_name):
             self._untrack(df_name)
 
     def _apply_indexer_assignment(self, target: ast.expr) -> None:
@@ -147,7 +150,7 @@ class Assignment(Flow):
             for column in labels:
                 if is_label(column):
                     tracker.try_add(column)
-        elif not _references_name(col_selector, df_name):
+        elif not _selects_existing(col_selector, df_name):
             self._untrack(df_name)
 
     def _apply_columns_assignment(self, target: ast.expr, value: ast.expr) -> None:

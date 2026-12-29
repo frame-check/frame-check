@@ -101,6 +101,14 @@ class IndexNames(ConstantLabels):
                 | ast.Subscript(value=inner)
             ) if not (isinstance(inner, ast.Attribute) and inner.attr in ("at", "iat")):
                 return self._known_index(inner)
+            case ast.Call(func=func) if (
+                (function := self._pandas_function(func)) is not None
+                and function[1] in ("read_csv", "read_table", "read_fwf")
+                and _keyword(expr, "names") is not None
+                and _keyword(expr, "index_col") is None
+            ):
+                # Fields without a name make the index, of any number of levels
+                return None
         return None if self._index_may_be_named(expr) else UNNAMED_INDEX
 
     def _index_may_be_named(self, expr: ast.expr) -> bool:

@@ -388,6 +388,11 @@ class Flow(Functions):
             reused.add(id(base))
             orders = {t.order for t in outcomes}
             base.order = orders.pop() if len(orders) == 1 else None
+            base.maybe = {
+                column
+                for column in columns
+                if any(column in t.maybe or column not in t.columns for t in outcomes)
+            }
             base.columns = columns
             indexes = {t.index for t in outcomes}
             base.index = indexes.pop() if len(indexes) == 1 else None

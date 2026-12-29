@@ -295,6 +295,11 @@ def aggregate(
         # Positional arguments: numeric_only for most; quantile's q
         if args and not (method == "quantile" and len(args) == 1):
             return None, []
+        if method == "quantile":
+            q = args[0] if args else keywords.get("q", 0.5)
+            if not isinstance(q, (int, float)):
+                # A list adds an unnamed index level
+                return None, []
         return _reduced(gb), []
     if method == "size":
         return (None if args or keywords else _size(gb)), []

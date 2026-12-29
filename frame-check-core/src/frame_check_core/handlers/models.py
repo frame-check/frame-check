@@ -313,16 +313,38 @@ def _format_fstring(values: list[ast.expr], definitions: dict[str, Result]) -> R
 
 
 def _lambda_columns(body: ast.expr, param: str) -> tuple[Label, ...]:
-    """Collect the column labels read as `param["col"]` inside a lambda body."""
+    """
+    Collect the column labels read as `param["col"]` inside a lambda body.
+
+    Not those that may not be read, like `d["b"]` in `d["b"] if "b" in d
+    else 0`, nor in nested scopes, where `param` may be another variable.
+    """
     columns: list[Label] = []
-    for child in ast.walk(body):
+    pending: list[ast.AST] = [body]
+    while pending:
+        child = pending.pop()
         match child:
+            case ast.IfExp(test=test):
+                pending.append(test)
+                continue
+            case ast.BoolOp(values=[first, *_]):
+                pending.append(first)
+                continue
+            case (
+                ast.Lambda()
+                | ast.ListComp()
+                | ast.SetComp()
+                | ast.DictComp()
+                | ast.GeneratorExp()
+            ):
+                continue
             case ast.Subscript(value=ast.Name(id=name), slice=key) if (
                 name == param
                 and (column := literal_label(key)) is not None
                 and column not in columns
             ):
                 columns.append(column)
+        pending.extend(reversed(list(ast.iter_child_nodes(child))))
     return tuple(columns)
 
 
@@ -340,8 +362,14 @@ def parse_args(
     definitions: dict[str, Result],
     frames: FrameResolver | None = None,
 ) -> tuple[list[Result], dict[str, Result]]:
-    argsv = [get_result(arg, definitions, frames) for arg in args]
+    argsv: list[Result] = []
     keywordsv: dict[str, Result] = {}
+    for arg in args:
+        if isinstance(arg, ast.Starred):
+            # f(*args): what follows isn't at a known position
+            keywordsv[UNPACKED] = Unknown
+            break
+        argsv.append(get_result(arg, definitions, frames))
     for kw in keywords:
         value = get_result(kw.value, definitions, frames)
         if kw.arg is not None:
@@ -365,6 +393,24 @@ def idx_or_key(
     if key is not None and key in keywords:
         return keywords[key]
     return Unknown
+
+
+def option(
+    args: list[Result],
+    keywords: dict[str, Result],
+    key: str,
+    default: Result,
+    idx: int | None = None,
+) -> Result:
+    """
+    The value of an optional argument: `default` if it isn't given, Unknown
+    if it can't be resolved or may be in a `**mapping`.
+    """
+    if idx is not None and len(args) > idx:
+        return args[idx]
+    if key in keywords:
+        return keywords[key]
+    return Unknown if UNPACKED in keywords else default
 
 
 PDFuncResult = tuple[set[Label] | None, IllegalAccess | None]
@@ -421,6 +467,40 @@ DFFunc = Callable[[set[Label], list[Result], dict[str, Result]], DFFuncResult]
 DFMethodResult = tuple["DF | None", "DF | None", IllegalAccess | None]
 
 
+# The methods with an `inplace` argument
+_INPLACE_METHODS = frozenset(
+    {
+        *("bfill", "clip", "drop", "drop_duplicates", "dropna", "eval", "ffill"),
+        *("fillna", "interpolate", "mask", "query", "rename", "replace"),
+        *("reset_index", "set_index", "sort_index", "sort_values", "where"),
+    }
+)
+
+
+def call_with_inplace(
+    name: str,
+    func: DFFunc,
+    columns: set[Label],
+    args: list[Result],
+    keywords: dict[str, Result],
+) -> DFFuncResult:
+    """
+    Run the handler `func` of the method `name`.
+
+    Handlers only know `inplace` as true or false. If it isn't known, the
+    frame may have the columns it had or the new ones, and the result is
+    that of a call returning a frame.
+    """
+    if (
+        name not in _INPLACE_METHODS
+        or option(args, keywords, "inplace", False) is not Unknown
+    ):
+        return func(set(columns), args, keywords)
+    _, returned, error = func(set(columns), args, {**keywords, "inplace": False})
+    updated, _, _ = func(set(columns), args, {**keywords, "inplace": True})
+    return None if updated is None else updated | columns, returned, error
+
+
 class DF:
     """This represents a state of a DataFrame. It should be considered immutable."""
 
@@ -433,7 +513,7 @@ class DF:
 
     def get_method(self, method_name: str) -> "DFMethod | None":
         if method_name in self.func_registry:
-            return DFMethod(self, self.func_registry[method_name])
+            return DFMethod(self, self.func_registry[method_name], method_name)
         return None
 
     @classmethod
@@ -446,9 +526,10 @@ class DF:
 
 
 class DFMethod:
-    def __init__(self, df: DF, func: DFFunc):
+    def __init__(self, df: DF, func: DFFunc, name: str):
         self.df = df
         self.func = func
+        self.name = name
 
     def __call__(
         self,
@@ -466,7 +547,9 @@ class DFMethod:
         if definitions is None:
             definitions = {}
         argsv, keywordsv = parse_args(args, keywords, definitions, frames)
-        updated, returned, error = self.func(self.df.columns.copy(), argsv, keywordsv)
+        updated, returned, error = call_with_inplace(
+            self.name, self.func, self.df.columns, argsv, keywordsv
+        )
         return (
             DF(updated) if updated is not None else None,
             DF(returned) if returned is not None else None,

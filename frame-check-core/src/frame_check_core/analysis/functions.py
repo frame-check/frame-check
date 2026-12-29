@@ -112,6 +112,11 @@ def _merge_returns(returns: list[_FrameSchema | None]) -> _FrameSchema | None:
         any(r.named_columns for r in known),
         indexes.pop() if len(indexes) == 1 else None,
         orders.pop() if len(orders) == 1 else None,
+        frozenset().union(*(r.maybe for r in known))
+        | (
+            frozenset().union(*(r.columns for r in known))
+            - frozenset.intersection(*(r.columns for r in known))
+        ),
     )
 
 
@@ -200,6 +205,7 @@ class Functions(Conditions):
                 self._columns_may_be_named(arg),
                 self._known_index(arg),
                 self._column_order(arg, frame[1]),
+                self._may_lack(arg, frame[1]),
             )
         if (
             not frames
@@ -414,6 +420,7 @@ class Functions(Conditions):
             tracker = Tracker.new_with_columns(param, list(schema.columns))
             tracker.index = schema.index
             tracker.order = schema.order
+            tracker.maybe = set(schema.maybe)
             child.dfs[param] = tracker
             if schema.named_index:
                 child._named_index.add(param)
@@ -448,6 +455,7 @@ class Functions(Conditions):
                 original.set_columns(set(effect.columns))
                 original.index = effect.index
                 original.order = effect.order
+                original.maybe = set(effect.maybe)
                 for alias in [source, *self._aliases(source)]:
                     for flags, named in (
                         (self._named_index, effect.named_index),
@@ -474,6 +482,7 @@ class Functions(Conditions):
                     name in self._named_columns,
                     tracker.index,
                     tracker.order,
+                    frozenset(tracker.maybe),
                 )
                 returned_name = (
                     value.id
@@ -506,6 +515,7 @@ class Functions(Conditions):
                     value.id in self._named_columns,
                     self._known_index(value),
                     tracker.order,
+                    frozenset(tracker.maybe),
                 )
         elif value is not None and (frame := self._eval_frame(value)) is not None:
             returned = _FrameSchema(
@@ -514,6 +524,7 @@ class Functions(Conditions):
                 self._columns_may_be_named(value),
                 self._known_index(value),
                 self._column_order(value, frame[1]),
+                self._may_lack(value, frame[1]),
             )
         self._returns.append(returned)
         if self._active and self._scopes[-1][0] is self._active[-1]:
@@ -844,6 +855,11 @@ class Functions(Conditions):
                 self.pandas_names,
             ) = saved_blocks
 
+        if not deferred:
+            # The code ran: a frame changed in it in an unknown way
+            for name in saved_dfs.keys() - inner_dfs.keys() - local_names:
+                del saved_dfs[name]
+
         # Columns the function may add are kept, and removals ignored, so
         # the enclosing frame is a superset of what it may be after a call.
         for name, copy in copies.items():
@@ -855,6 +871,7 @@ class Functions(Conditions):
             outer = saved_dfs[name]
             for column in copy.columns.keys() - outer.columns.keys():
                 outer.try_add(column)
+                outer.maybe.add(column)
             if copy.index != outer.index:
                 # The function may change the index
                 outer.index = None
