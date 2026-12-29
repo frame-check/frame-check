@@ -203,7 +203,6 @@ class Checker(Reads):
                 # import pandas or import pandas as pd
                 self.pandas_aliases.add(name)
             self._imported[name] = alias.name
-        self._note_earlier_writes()
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -222,7 +221,6 @@ class Checker(Reads):
             self._imported[local_name] = node.module or "."
             if node.module == "pandas" and alias.name != "*":
                 self.pandas_names[local_name] = alias.name
-        self._note_earlier_writes()
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:

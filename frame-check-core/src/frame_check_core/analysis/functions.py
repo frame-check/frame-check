@@ -581,16 +581,14 @@ class Functions(Conditions):
             self._functions[node.name] = result
         else:
             self._functions.pop(node.name, None)
-        self._note_writes(node, local_names)
+        self._unnoted.append((node, local_names))
+        if any(isinstance(value, (list, dict)) for value in self.definitions.values()):
+            self._note_earlier_writes()
 
     def _note_writes(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef, local_names: set[str]
     ) -> None:
         """Note what a function changes in the enclosing scopes when called."""
-        if not self.pandas_aliases and not self.pandas_names:
-            # There are no frames to change until pandas is imported
-            self._unnoted.append((node, local_names))
-            return
         scan = self._module_scan()
         if (within := scan.within.get(id(node))) is None:
             scan = scan_module(node)
@@ -608,11 +606,14 @@ class Functions(Conditions):
             self._forget_mutated(base)
 
     def _note_earlier_writes(self) -> None:
-        """Note the changes of functions defined before pandas was imported."""
-        if self._unnoted and (self.pandas_aliases or self.pandas_names):
-            unnoted, self._unnoted = self._unnoted, []
-            for node, local_names in unnoted:
-                self._note_writes(node, local_names)
+        """
+        Note the changes of the functions defined so far in this scope.
+
+        Done when a frame is bound in it, or a list or dict may change.
+        """
+        unnoted, self._unnoted = self._unnoted, []
+        for node, local_names in unnoted:
+            self._note_writes(node, local_names)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -775,10 +776,13 @@ class Functions(Conditions):
             self._conditional,
             self._assigned,
             self._function_writes,
+            self._unnoted,
             self._imported,
             self.pandas_aliases,
             self.pandas_names,
         )
+        # Functions of the enclosing scopes don't change the names of this one
+        self._unnoted = []
         self._function_writes = {
             k: None if v is None else set(v)
             for k, v in self._function_writes.items()
@@ -850,6 +854,7 @@ class Functions(Conditions):
                 self._conditional,
                 self._assigned,
                 self._function_writes,
+                self._unnoted,
                 self._imported,
                 self.pandas_aliases,
                 self.pandas_names,

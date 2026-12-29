@@ -559,6 +559,8 @@ class Assignment(Flow):
         else:
             self._bind_value(target, value)
         if name in self.dfs:
+            if self._unnoted:
+                self._note_earlier_writes()
             if name in self._declared and len(self._scopes) == 1:
                 # A function declares it global, and may rebind it
                 self._untrack(name)

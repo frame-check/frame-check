@@ -171,8 +171,8 @@ class State(ast.NodeVisitor):
         # Columns that the functions defined so far may add to a frame of an
         # enclosing scope, by its name there (None for unknown columns)
         self._function_writes: dict[str, set[Label] | None] = {}
-        # Functions defined before pandas is imported, with their local names,
-        # whose changes aren't noted yet (see _note_writes)
+        # Functions defined in the current scope, with their local names,
+        # whose changes aren't in _function_writes yet
         self._unnoted: list[
             tuple[ast.FunctionDef | ast.AsyncFunctionDef, set[str]]
         ] = []
