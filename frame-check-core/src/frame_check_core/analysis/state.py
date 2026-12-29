@@ -132,6 +132,8 @@ class State(ast.NodeVisitor):
         self.pandas_aliases: set[str] = set()
         # Frames whose index may carry names (see _index_may_be_named)
         self._named_index: set[str] = set()
+        # Names that held the index of a frame (`idx = df.index`)
+        self._index_objects: set[str] = set()
         # Frames whose columns axis may be named or a MultiIndex
         # (see _columns_may_be_named)
         self._named_columns: set[str] = set()
@@ -657,6 +659,16 @@ class State(ast.NodeVisitor):
         if flags is self._named_index and (tracker := self.dfs.get(name)):
             # Its index names aren't known anymore
             tracker.index = None
+
+    def _name_shared_index(self) -> None:
+        """
+        Note that an index object gets a name (`df.index.name = "a"`).
+
+        Frames made from each other may share it: `df2 = df * 2`.
+        """
+        for tracker in self.dfs.values():
+            tracker.index = None
+        self._named_index.update(self.dfs)
 
     def _bind_alias(self, target: str, source: str) -> None:
         """Make `target` refer to the same object as `source` (`df2 = df`)."""

@@ -1135,7 +1135,7 @@ df = pd.DataFrame({"a": [1.0]})
 df.index.name = "id"
 print(df.query("id == 1"), df.sort_values("id"), df.groupby("id").sum())
 
-### query index names via setattr [known failure]
+### query index names via setattr
 df = pd.DataFrame({"a": [1.0]})
 idx = df.index
 idx.name = "id"
@@ -1783,7 +1783,7 @@ o = pd.DataFrame({"z": [1]}, index=[1])
 df = o.join(df)
 print(df.reset_index()["index"])
 
-### index name shared through op [known failure]
+### index name shared through op
 a = pd.DataFrame({"a": [1]})
 b = a * 2
 b.index.name = "id"

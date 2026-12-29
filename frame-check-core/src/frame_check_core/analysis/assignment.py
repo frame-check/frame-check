@@ -11,6 +11,7 @@ from frame_check_core.analysis.axis_names import (
     _index_attribute_root,
     _indexer_target,
 )
+from frame_check_core.analysis.escapes import held_values
 from frame_check_core.analysis.flow import Flow
 from frame_check_core.analysis.selections import (
     _keeps_columns,
@@ -293,11 +294,12 @@ class Assignment(Flow):
                 if not isinstance(element, ast.Name):
                     self._escape(element)
             return
-        elif isinstance(value, ast.IfExp) and any(
-            isinstance(target, ast.Name) and _may_be_itself(value, target.id)
-            for target in node.targets
-        ):
-            # df = df if c else df.dropna()
+        elif isinstance(value, ast.IfExp):
+            # df = df if c else df2: df may be df2 now, but still has its name
+            targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            for held in held_values(value):
+                if not (isinstance(held, ast.Name) and held.id in targets):
+                    self._escape(held)
             return
         self._escape(value)
 
@@ -368,6 +370,16 @@ class Assignment(Flow):
         for target in node.targets:
             if (root := _index_attribute_root(target)) is not None:
                 self._mark_named(self._named_index, root)
+                if not (isinstance(target, ast.Attribute) and target.attr == "index"):
+                    self._name_shared_index()
+            elif (
+                isinstance(target, ast.Attribute)
+                and target.attr in ("name", "names")
+                and isinstance(target.value, ast.Name)
+                and target.value.id in self._index_objects
+            ):
+                # idx = df.index; idx.name = ...
+                self._name_shared_index()
             # df.columns.name = ...: melt names its variable column after it
             if (root := _columns_axis_root(target)) is not None:
                 self._mark_named(self._named_columns, root)
@@ -536,6 +548,8 @@ class Assignment(Flow):
     def _assign_name(self, target: ast.Name, value: ast.expr) -> None:
         """Handle `name = value`, and note whether the value is a frame."""
         name = target.id
+        if isinstance(value, ast.Attribute) and value.attr == "index":
+            self._index_objects.add(name)
         is_frame = self._is_frame(value)
         if isinstance(value, ast.Constant) and value.value is None:
             # try: import pandas as pd / except ImportError: pd = None

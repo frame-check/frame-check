@@ -582,9 +582,9 @@ class Flow(Functions):
         visited for real from that widened state, reporting each problem
         once.
 
-        A quiet pass from which a write failed (a missing dependency) is
-        repeated from the widened state, up to `_LOOP_PASSES` times, since
-        the column may exist on a later iteration. Quiet passes aren't
+        The quiet pass is repeated from the widened state until it adds
+        nothing, up to `_LOOP_PASSES` times: a later iteration may start with
+        the columns of an earlier one, and rename them. Quiet passes aren't
         nested: those of a loop cover the loops in it, and the cost only
         grows with the depth.
 
@@ -636,12 +636,11 @@ class Flow(Functions):
                 if not self._unreachable:
                     after.append(self._save_state(names))
 
-                failed = len(self.diagnostics) > mark
                 self._forget_pass(mark, node_ids)
                 signature = _state_signature(current)
                 self._merge_states(names, current, after)
                 current = self._save_state(names)
-                if not failed or _state_signature(current) == signature:
+                if _state_signature(current) == signature:
                     break
             else:
                 # Later iterations may add more columns

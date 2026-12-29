@@ -287,6 +287,13 @@ class Checker(Reads):
         """
         if (name := self._inplace_index_naming(node.value)) is not None:
             self._mark_named(self._named_index, name)
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and isinstance(node.value.func.value, ast.Attribute)
+            ):
+                # df.index.set_names("a", inplace=True)
+                self._name_shared_index()
         self._try_dataframe_method(node.value, target=None)
         self._apply_inplace_axis_rename(node.value)
         self.generic_visit(node)
