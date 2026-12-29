@@ -36,7 +36,7 @@ dev = [
 docs = [
     "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=1.0.8",
-    "pymdown-extensions>=12.3",
+    "pymdown-extensions>=14.0.1",
     "zensical>=0.1.3",
 ]
 
