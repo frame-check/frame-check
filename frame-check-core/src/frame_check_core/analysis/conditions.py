@@ -9,7 +9,6 @@ from frame_check_core.analysis.evaluation import Evaluation
 from frame_check_core.analysis.syntax import _root_name
 from frame_check_core.attributes import may_be_column
 from frame_check_core.handlers.models import (
-    LoopLabels,
     Pending,
     Truth,
     Unknown,

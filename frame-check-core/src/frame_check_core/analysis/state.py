@@ -6,7 +6,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from frame_check_core import diagnostic
-from frame_check_core.analysis.escapes import IndirectWrites, held_values
+from frame_check_core.analysis.escapes import (
+    IndirectWrites,
+    ModuleScan,
+    held_names,
+)
 from frame_check_core.analysis.name_uses import _NameUses, _scan_names
 from frame_check_core.analysis.syntax import _binding_counts
 from frame_check_core.attributes import may_be_column
@@ -151,17 +155,22 @@ class State(ast.NodeVisitor):
         self._withs: list[_Exits] = []
         # Names assigned so far in the current scope
         self._assigned: set[str] = set()
-        # What the module does to objects reached indirectly, the names of
-        # its functions and all the names bound in it. Shared with helper
+        # What the module does to objects reached indirectly, what it defines
+        # and changes, and all the names bound in it. Shared with helper
         # scopes, and computed when first needed.
         self._indirect_writes: Callable[[], IndirectWrites] = lambda: IndirectWrites(
             None, True
         )
-        self._module_functions: Callable[[], set[str]] = set
+        self._module_scan: Callable[[], ModuleScan] = ModuleScan
         self._module_bound: Callable[[], Container[str]] = set
         # Columns that the functions defined so far may add to a frame of an
         # enclosing scope, by its name there (None for unknown columns)
         self._function_writes: dict[str, set[Label] | None] = {}
+        # Functions defined before pandas is imported, with their local names,
+        # whose changes aren't noted yet (see _note_writes)
+        self._unnoted: list[
+            tuple[ast.FunctionDef | ast.AsyncFunctionDef, set[str]]
+        ] = []
         # The modules that imported names come from
         self._imported: dict[str, str] = {}
         # Methods of DataFrame, and pandas functions, replaced by the code
@@ -317,8 +326,8 @@ class State(ast.NodeVisitor):
             visit(node.value)
             visit(node.slice)
             return
-        for field in node._fields:
-            value = getattr(node, field, None)
+        for name in node._fields:
+            value = getattr(node, name, None)
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, ast.AST):
@@ -462,15 +471,21 @@ class State(ast.NodeVisitor):
         the frame `a` without its name. It keeps being tracked, with the
         columns that the module may add to any such frame.
         """
-        for value in held_values(expr):
-            if not isinstance(value, ast.Name):
-                continue
-            name = value.id
+        for name in held_names(expr):
             if name in self.dfs:
                 self._add_columns(name, self._indirect_writes().labels)
-            elif isinstance(self.definitions.get(name), (list, dict)):
-                if self._indirect_writes().any:
-                    self._forget_mutated(value)
+            elif (
+                isinstance(self.definitions.get(name), (list, dict))
+                and self._indirect_writes().any
+            ):
+                self._forget_mutated(ast.Name(name))
+
+    def _may_escape(self, expr: ast.expr) -> bool:
+        """Whether `_escape` may do anything for `expr`."""
+        return any(
+            name in self.dfs or isinstance(self.definitions.get(name), (list, dict))
+            for name in held_names(expr)
+        )
 
     def _add_columns(self, name: str, labels: Iterable[Label] | None) -> None:
         """Add columns that the frame `name` may have, or any (None)."""

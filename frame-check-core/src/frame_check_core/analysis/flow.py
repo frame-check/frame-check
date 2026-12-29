@@ -49,12 +49,28 @@ def _matches(pattern: ast.pattern, subject: tuple[Any] | None) -> bool | None:
 
 def _names_in(nodes: Iterable[ast.AST]) -> set[str]:
     """The names used anywhere in `nodes`."""
-    return {
-        child.id
-        for node in nodes
-        for child in ast.walk(node)
-        if type(child) is ast.Name
-    }
+    names: set[str] = set()
+    # Like ast.walk, but quicker, as this runs for every branch
+    pending: list[Any] = list(nodes)
+    while pending:
+        node = pending.pop()
+        cls = type(node)
+        if cls is ast.Name:
+            names.add(node.id)
+        elif cls is ast.Attribute:
+            pending.append(node.value)
+        elif cls is ast.Call:
+            pending.append(node.func)
+            pending += node.args
+            pending += node.keywords
+        elif cls is not ast.Constant:
+            for field in node._fields:
+                value = getattr(node, field, None)
+                if type(value) is list:
+                    pending += [item for item in value if isinstance(item, ast.AST)]
+                elif isinstance(value, ast.AST):
+                    pending.append(value)
+    return names
 
 
 def _raises(body: list[ast.stmt]) -> bool:

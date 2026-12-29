@@ -13,6 +13,7 @@ from frame_check_core.analysis.escapes import (
     STORING_METHODS,
     column_writes,
     held_values,
+    scan_module,
 )
 from frame_check_core.analysis.state import _FrameSchema
 from frame_check_core.analysis.syntax import (
@@ -308,6 +309,11 @@ class Functions(Conditions):
         Let the arguments of a call be changed indirectly (see `_escape`), if
         it's to a function of the module that wasn't analysed, or stores them.
         """
+        if not call.args and not call.keywords:
+            if isinstance(call.func, ast.Name) and call.func.id == "globals":
+                self.dfs.clear()
+                self.definitions.clear()
+            return
         arguments = [*call.args, *(kw.value for kw in call.keywords)]
         match call.func:
             case ast.Name(id="exec" | "globals"):
@@ -323,9 +329,10 @@ class Functions(Conditions):
                         self._untrack(name)
                 return
             case ast.Name(id=name):
-                if name == "map":
-                    pass
-                elif name not in self._module_functions():
+                if name != "map" and not (
+                    any(map(self._may_escape, arguments))
+                    and name in self._module_scan().functions
+                ):
                     return
             case ast.Attribute(attr=name):
                 if self._pandas_function(call.func) is not None:
@@ -334,7 +341,10 @@ class Functions(Conditions):
                             # pd.eval("b = a * 2", target=df)
                             self._untrack(target)
                     return
-                if name not in STORING_METHODS and name not in self._module_functions():
+                if name not in STORING_METHODS and not (
+                    any(map(self._may_escape, arguments))
+                    and name in self._module_scan().functions
+                ):
                     return
             case _:
                 return
@@ -371,7 +381,7 @@ class Functions(Conditions):
         child._frame_functions = self._frame_functions
         child._dynamic_attributes = self._dynamic_attributes
         child._indirect_writes = self._indirect_writes
-        child._module_functions = self._module_functions
+        child._module_scan = self._module_scan
         child._module_bound = self._module_bound
         child._patched = self._patched
         local = _function_locals(fn)
@@ -566,7 +576,17 @@ class Functions(Conditions):
         self, node: ast.FunctionDef | ast.AsyncFunctionDef, local_names: set[str]
     ) -> None:
         """Note what a function changes in the enclosing scopes when called."""
-        for base, labels in column_writes(node):
+        if not self.pandas_aliases and not self.pandas_names:
+            # There are no frames to change until pandas is imported
+            self._unnoted.append((node, local_names))
+            return
+        scan = self._module_scan()
+        if (within := scan.within.get(id(node))) is None:
+            scan = scan_module(node)
+            within = scan.within[id(node)]
+        if within.start == within.stop:
+            return
+        for base, labels in column_writes(scan.writes[within]):
             if not isinstance(base, ast.Name) or base.id in local_names:
                 continue
             known = self._function_writes.setdefault(base.id, set())
@@ -575,6 +595,13 @@ class Functions(Conditions):
             elif known is not None:
                 known.update(labels)
             self._forget_mutated(base)
+
+    def _note_earlier_writes(self) -> None:
+        """Note the changes of functions defined before pandas was imported."""
+        if self._unnoted and (self.pandas_aliases or self.pandas_names):
+            unnoted, self._unnoted = self._unnoted, []
+            for node, local_names in unnoted:
+                self._note_writes(node, local_names)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 

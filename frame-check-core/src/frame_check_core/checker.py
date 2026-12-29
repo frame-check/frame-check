@@ -35,7 +35,7 @@ from typing import Self
 
 from frame_check_core import diagnostic
 from frame_check_core.analysis.dynamic_attributes import _dynamic_attributes
-from frame_check_core.analysis.escapes import indirect_writes, module_functions
+from frame_check_core.analysis.escapes import indirect_writes, scan_module
 from frame_check_core.analysis.reads import Reads
 from frame_check_core.analysis.syntax import (
     _binding_counts,
@@ -155,8 +155,8 @@ class Checker(Reads):
         self._module = node
         self._module_name_sets = None
         self._dynamic_attributes = cache(partial(_dynamic_attributes, node))
-        self._indirect_writes = cache(partial(indirect_writes, node))
-        self._module_functions = cache(partial(module_functions, node))
+        scan = self._module_scan = cache(partial(scan_module, node))
+        self._indirect_writes = cache(lambda: indirect_writes(scan()))
         self._module_bound = cache(lambda: _binding_counts(node)[0].keys())
         self._scopes, self._uses = [(node, None)], {}
         self.generic_visit(node)
@@ -203,6 +203,7 @@ class Checker(Reads):
                 # import pandas or import pandas as pd
                 self.pandas_aliases.add(name)
             self._imported[name] = alias.name
+        self._note_earlier_writes()
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -221,6 +222,7 @@ class Checker(Reads):
             self._imported[local_name] = node.module or "."
             if node.module == "pandas" and alias.name != "*":
                 self.pandas_names[local_name] = alias.name
+        self._note_earlier_writes()
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
