@@ -236,8 +236,7 @@ HELPER_EXPRESSIONS = [
 ]
 HELPER_STATEMENTS = ["h_add($v)", "h_rename($v)", "h_two($v, $w)"]
 
-# With other features, which are off by default because the checker is known
-# to be wrong about them
+# With other features, which are off by default
 CONDITIONAL_EXPRESSIONS = ["($v if $flag else $w)"]
 MAYBE_EXPRESSIONS = ["h_maybe($v, $flag)"]
 INDEX_NAME_STATEMENTS = ['$v.index.name = "$c"']

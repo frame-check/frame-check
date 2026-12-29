@@ -1,11 +1,16 @@
 """What the checker knows while it walks the code, and the walk itself."""
 
 import ast
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Container, Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 from frame_check_core import diagnostic
+from frame_check_core.analysis.escapes import (
+    IndirectWrites,
+    ModuleScan,
+    held_names,
+)
 from frame_check_core.analysis.name_uses import _NameUses, _scan_names
 from frame_check_core.analysis.syntax import _binding_counts
 from frame_check_core.attributes import may_be_column
@@ -48,6 +53,7 @@ def _same_state(a: _State, b: _State) -> bool:
         elif (
             x.mode != y.mode
             or x.columns != y.columns
+            or x.maybe != y.maybe
             or x.index != y.index
             or x.order != y.order
             or pairs.setdefault(id(y), id(x)) != id(x)
@@ -56,6 +62,16 @@ def _same_state(a: _State, b: _State) -> bool:
     if len(set(pairs.values())) != len(pairs):
         return False
     return all(value is b[1][name] for name, value in a[1].items())
+
+
+@dataclass(slots=True)
+class _Exits:
+    """States of `names` where a block is left early, e.g. by a `break`."""
+
+    names: set[str]
+    breaks: list[_State] = field(default_factory=list)
+    continues: list[_State] = field(default_factory=list)
+    raises: list[_State] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -80,6 +96,8 @@ class _FrameSchema:
     # The names of its index levels, if known exactly (see `_known_index`)
     index: tuple[Label | None, ...] | None = None
     order: tuple[Label, ...] | None = None
+    # The columns it may not have (see `Tracker.maybe`)
+    maybe: frozenset[Label] = frozenset()
 
 
 class State(ast.NodeVisitor):
@@ -114,6 +132,8 @@ class State(ast.NodeVisitor):
         self.pandas_aliases: set[str] = set()
         # Frames whose index may carry names (see _index_may_be_named)
         self._named_index: set[str] = set()
+        # Names that held the index of a frame (`idx = df.index`)
+        self._index_objects: set[str] = set()
         # Frames whose columns axis may be named or a MultiIndex
         # (see _columns_may_be_named)
         self._named_columns: set[str] = set()
@@ -125,11 +145,46 @@ class State(ast.NodeVisitor):
         self._bound: set[str] = set()
         # Enclosing-scope frames whose diagnostics are suppressed (see _report)
         self._quiet: set[str] = set()
-        # Depth of enclosing try/with blocks, where a `raise` may be caught
-        # (try handlers, pytest.raises, contextlib.suppress) and continue
-        self._may_be_caught = 0
-        # Depth of enclosing loops (see _visit_loop_body)
-        self._loop_depth = 0
+        # Whether the code being visited certainly never runs: it follows a
+        # `return`, or a condition is certainly false (see Conditions)
+        self._unreachable = False
+        # Whether it may not run in a helper called with these arguments.
+        # Its problems aren't reported: the condition may depend on them.
+        self._conditional = False
+        # Depth of enclosing blocks where a KeyError is caught
+        self._caught = 0
+        # Whether this is a quiet pass over a loop body (see _widen_for_loop)
+        self._widening = False
+        # The enclosing loops and `with` blocks of the current function
+        self._loops: list[_Exits] = []
+        self._withs: list[_Exits] = []
+        # Names assigned so far in the current scope
+        self._assigned: set[str] = set()
+        # What the module does to objects reached indirectly, what it defines
+        # and changes, and all the names bound in it. Shared with helper
+        # scopes, and computed when first needed.
+        self._indirect_writes: Callable[[], IndirectWrites] = lambda: IndirectWrites(
+            None, True
+        )
+        self._module_scan: Callable[[], ModuleScan] = ModuleScan
+        self._module_bound: Callable[[], Container[str]] = set
+        # Columns that the functions defined so far may add to a frame of an
+        # enclosing scope, by its name there (None for unknown columns)
+        self._function_writes: dict[str, set[Label] | None] = {}
+        # Functions defined in the current scope whose changes aren't in
+        # _function_writes yet, with their local names, and the other names
+        # they use (None until needed)
+        self._unnoted: list[
+            tuple[ast.FunctionDef | ast.AsyncFunctionDef, set[str], set[str] | None]
+        ] = []
+        # The modules that imported names come from
+        self._imported: dict[str, str] = {}
+        # Methods of DataFrame, and pandas functions, replaced by the code
+        self._patched: set[str] = set()
+        # Lambdas and generators whose code runs later, by node id
+        self._deferred: set[int] = set()
+        # In-place calls whose effects on the frame were applied
+        self._applied_inplace: set[int] = set()
         # For each enclosing try body: the names it mentions, and the states
         # they reached so far, which its handlers may start from (see
         # visit_Try)
@@ -210,14 +265,7 @@ class State(ast.NodeVisitor):
         A function body runs later, in its own scope, so its statements
         aren't points of the block.
         """
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            saved, self._try_states = self._try_states, []
-            try:
-                visitor(self, node)
-            finally:
-                self._try_states = saved
-        else:
-            visitor(self, node)
+        visitor(self, node)
         if isinstance(node, ast.stmt):
             for names, states in self._try_states:
                 self._add_try_state(names, states)
@@ -225,8 +273,15 @@ class State(ast.NodeVisitor):
     def _add_try_state(self, names: set[str], states: list[_State]) -> None:
         """
         Append a copy of the current state of `names`, unless unchanged.
+        """
+        state = self._copy_state(names)
+        if not states or not _same_state(states[-1], state):
+            states.append(state)
 
-        Aliases (names sharing a tracker) share the copy.
+    def _copy_state(self, names: set[str]) -> _State:
+        """
+        A copy of the current state of `names`, which later changes don't
+        affect. Aliases (names sharing a tracker) share the copy.
         """
         trackers, values, named, named_columns = self._save_state(names)
         copies: dict[int, Tracker[Strict] | Tracker[Relaxed]] = {}
@@ -235,9 +290,7 @@ class State(ast.NodeVisitor):
                 if (copy := copies.get(id(tracker))) is None:
                     copy = copies[id(tracker)] = tracker.copy()
                 trackers[name] = copy
-        state: _State = (trackers, values, named, named_columns)
-        if not states or not _same_state(states[-1], state):
-            states.append(state)
+        return trackers, values, named, named_columns
 
     def generic_visit(self, node: ast.AST) -> None:
         """
@@ -257,6 +310,8 @@ class State(ast.NodeVisitor):
             # directly, preserving the mutation check in visit_Attribute.
             if isinstance(node.func, ast.Attribute):
                 self._forget_mutated(node.func.value)
+                if isinstance(node.func.value, ast.Attribute):
+                    self._skip_accessor(node.func)
                 visit(node.func.value)
             else:
                 visit(node.func)
@@ -278,14 +333,22 @@ class State(ast.NodeVisitor):
             visit(node.value)
             visit(node.slice)
             return
-        for field in node._fields:
-            value = getattr(node, field, None)
+        for name in node._fields:
+            value = getattr(node, name, None)
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, ast.AST):
                         visit(item)
             elif isinstance(value, ast.AST):
                 visit(value)
+
+    def _skip_accessor(self, node: ast.Attribute) -> None:
+        """
+        Don't check `df.geo` in `df.geo.area` as a column: a Series has no
+        attribute `area`, so `geo` is an accessor registered elsewhere.
+        """
+        if isinstance(node.value, ast.Attribute) and may_be_column(node.attr):
+            self._skip_subscripts.add(id(node.value))
 
     def _skip_leaf(self, node: ast.AST) -> None:
         """Leaf nodes can't contain column references, so don't descend."""
@@ -366,9 +429,18 @@ class State(ast.NodeVisitor):
         while isinstance(expr, (ast.Attribute, ast.Subscript)):
             expr = expr.value
         if isinstance(expr, ast.Name) and isinstance(
-            self.definitions.get(expr.id), (list, dict, Pending)
+            changed := self.definitions.get(expr.id), (list, dict, Pending)
         ):
             del self.definitions[expr.id]
+            if isinstance(changed, Pending):
+                return
+            # Other names of the same object (`other = rows`), and lists
+            # holding it (`rows = [row]`)
+            for name, value in list(self.definitions.items()):
+                if value is changed or (
+                    isinstance(value, list) and any(v is changed for v in value)
+                ):
+                    del self.definitions[name]
 
     def _may_read_column(self, node: ast.Attribute) -> bool:
         """Whether `<frame>.<name>` may only be the column `name`."""
@@ -382,6 +454,56 @@ class State(ast.NodeVisitor):
         # Its index and columns axis may be named
         self._named_index.add(name)
         self._named_columns.add(name)
+
+    def _rebind(self, name: str) -> None:
+        """
+        Make `name` hold something else: a function, a module, nothing.
+
+        It no longer refers to what it did, like a frame or pandas.
+        """
+        self._bound.add(name)
+        self._assigned.add(name)
+        self.dfs.pop(name, None)
+        self.definitions.pop(name, None)
+        self._functions.pop(name, None)
+        self._imported.pop(name, None)
+        self.pandas_aliases.discard(name)
+        self.pandas_names.pop(name, None)
+
+    def _escape(self, expr: ast.expr) -> None:
+        """
+        Let the objects `expr` evaluates to or holds be changed indirectly.
+
+        `frames = [a, b]`, `self.df = a`, `f(a)`: the code may then reach
+        the frame `a` without its name. It keeps being tracked, with the
+        columns that the module may add to any such frame.
+        """
+        for name in held_names(expr):
+            if name in self.dfs:
+                self._add_columns(name, self._indirect_writes().labels)
+            elif (
+                isinstance(self.definitions.get(name), (list, dict))
+                and self._indirect_writes().any
+            ):
+                self._forget_mutated(ast.Name(name))
+
+    def _may_escape(self, expr: ast.expr) -> bool:
+        """Whether `_escape` may do anything for `expr`."""
+        for name in held_names(expr):
+            if name in self.dfs or isinstance(self.definitions.get(name), (list, dict)):
+                return True
+        return False
+
+    def _add_columns(self, name: str, labels: Iterable[Label] | None) -> None:
+        """Add columns that the frame `name` may have, or any (None)."""
+        if labels is None:
+            self._untrack(name)
+            return
+        tracker = self.dfs[name]
+        for label in labels:
+            if label not in tracker.columns:
+                tracker.try_add(label)
+                tracker.maybe.add(label)
 
     def _is_frame_root(self, name: str | None) -> bool:
         """Whether a chain starting at `name` can evaluate to a frame."""
@@ -423,20 +545,44 @@ class State(ast.NodeVisitor):
                 return self._is_frame_annotation(inner)
         return False
 
-    def _report(self, frame_name: str | None, diag: diagnostic.Diagnostic) -> None:
+    def _report(
+        self,
+        frame_name: str | None,
+        diag: diagnostic.Diagnostic,
+        *,
+        attribute: bool = False,
+    ) -> None:
         """
         Record a diagnostic about the frame named `frame_name`.
 
         Frames from an enclosing scope seen inside a function body are quiet:
         the function may run after the frame changed, so their state there
-        is uncertain.
+        is uncertain. So is code that never runs, or where the KeyError is
+        caught (`attribute` reads raise AttributeError instead).
         """
-        if frame_name not in self._quiet:
+        if self._widening:
+            # Only counted (see _widen_for_loop)
             self.diagnostics.append(diag)
+            return
+        if (
+            frame_name in self._quiet
+            or self._unreachable
+            or self._conditional
+            or (self._caught and not attribute)
+        ):
+            return
+        self.diagnostics.append(diag)
 
     def _is_known(self, name: str) -> bool:
         """Whether `name` refers to a variable the code binds somewhere."""
-        return name in self.definitions or name in self._bound
+        return (
+            name in self.definitions
+            or name in self._bound
+            # `__builtins__`, `__file__`
+            or name.startswith("__")
+            # A function may run after a name below it is bound
+            or (len(self._scopes) > 1 and name in self._module_bound())
+        )
 
     def _is_pandas_call(self, expr: ast.expr) -> bool:
         """Whether `expr` is a call like `pd.read_csv(...)`."""
@@ -515,6 +661,16 @@ class State(ast.NodeVisitor):
         if flags is self._named_index and (tracker := self.dfs.get(name)):
             # Its index names aren't known anymore
             tracker.index = None
+
+    def _name_shared_index(self) -> None:
+        """
+        Note that an index object gets a name (`df.index.name = "a"`).
+
+        Frames made from each other may share it: `df2 = df * 2`.
+        """
+        for tracker in self.dfs.values():
+            tracker.index = None
+        self._named_index.update(self.dfs)
 
     def _bind_alias(self, target: str, source: str) -> None:
         """Make `target` refer to the same object as `source` (`df2 = df`)."""

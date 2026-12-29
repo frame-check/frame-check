@@ -140,9 +140,9 @@ x = df["Z"]
 def test_branch_that_raises_is_excluded():
     checker = check("""
 df = pd.DataFrame({"A": [1]})
-if "B" not in df:
+if len(df) > 1:
     df["X"] = 1
-    raise ValueError("no B")
+    raise ValueError("too long")
 x = df["X"]
 """)
     assert len(checker.diagnostics) == 1

@@ -364,7 +364,8 @@ def test_conditional_alias_does_not_leave_stale_inputs():
         selected["added"] = 1
         df["added"]
         other["added"]
-        selected["typo"]
-    """,
-        "typo",
+        # Nor a stale result: df["late"] = 1 may add a column to it
+        df["late"] = 1
+        selected["late"]
+    """
     )

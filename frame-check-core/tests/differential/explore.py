@@ -4,8 +4,8 @@ Search many random programs for differences between the checker and pandas.
     uv run frame-check-core/tests/differential/explore.py --count 20000
     uv run frame-check-core/tests/differential/explore.py --features flow,exits
 
-Prints the reduced programs, one per kind of difference. The search includes
-the features that test_programs.py leaves out because of known failures.
+Prints the reduced programs, one per kind of difference. A few remain with
+every feature: errors in code that didn't run, or hidden by another exception.
 """
 
 import argparse
